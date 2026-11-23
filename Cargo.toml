@@ -9,6 +9,7 @@ repository = "https://github.com/landians/accelerator"
 documentation = "https://docs.rs/accelerator"
 keywords = ["cache", "redis", "moka", "async", "singleflight"]
 categories = ["caching", "asynchronous"]
+exclude = ["CLAUDE.md", "**/.DS_Store"]
 
 [features]
 default = []
