@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use redis::AsyncCommands;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::OnceCell;
 
 use crate::backend::{InvalidationSubscriber, RemoteBackend, StoredEntry, StoredValue};
 use crate::error::{CacheError, CacheResult};
@@ -16,6 +17,11 @@ use crate::error::{CacheError, CacheResult};
 // This placeholder keeps `StoredEntry` non-expired for value transport only.
 // Real expiration remains enforced by Redis through PSETEX at write time.
 const REDIS_READ_PLACEHOLDER_TTL: Duration = Duration::from_secs(3600);
+
+/// Default timeout for establishing a redis connection.
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+/// Default timeout for a single redis command response.
+const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// JSON wire format persisted in Redis value bytes.
 #[derive(Serialize, serde::Deserialize)]
@@ -37,8 +43,15 @@ where
     client: redis::Client,
     /// Optional key prefix to isolate logical business domains.
     key_prefix: String,
-    /// Lazily initialized shared multiplexed connection.
-    connection: Arc<AsyncMutex<Option<redis::aio::MultiplexedConnection>>>,
+    /// Timeout for establishing a connection (initial and reconnect).
+    connection_timeout: Duration,
+    /// Timeout for each command response.
+    response_timeout: Duration,
+    /// Lazily initialized shared connection manager.
+    ///
+    /// `ConnectionManager` reconnects automatically after the link drops, so
+    /// the handle stays valid across redis restarts and network failures.
+    connection: Arc<OnceCell<ConnectionManager>>,
     /// Type marker.
     _marker: PhantomData<V>,
 }
@@ -48,11 +61,18 @@ where
     V: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     /// Creates a new redis backend.
-    fn new(client: redis::Client, key_prefix: String) -> Self {
+    fn new(
+        client: redis::Client,
+        key_prefix: String,
+        connection_timeout: Duration,
+        response_timeout: Duration,
+    ) -> Self {
         Self {
             client,
             key_prefix,
-            connection: Arc::new(AsyncMutex::new(None)),
+            connection_timeout,
+            response_timeout,
+            connection: Arc::new(OnceCell::new()),
             _marker: PhantomData,
         }
     }
@@ -97,20 +117,21 @@ where
             .max(1) as u64
     }
 
-    /// Opens a multiplexed async redis connection.
-    async fn connection(&self) -> CacheResult<redis::aio::MultiplexedConnection> {
-        let mut slot = self.connection.lock().await;
-        if let Some(conn) = slot.as_ref() {
-            return Ok(conn.clone());
-        }
-
-        let conn = self
-            .client
-            .get_multiplexed_async_connection()
+    /// Returns the shared auto-reconnecting connection, creating it on first use.
+    ///
+    /// A failed initial connect is not cached; the next call retries.
+    async fn connection(&self) -> CacheResult<ConnectionManager> {
+        let manager = self
+            .connection
+            .get_or_try_init(|| async {
+                let config = ConnectionManagerConfig::new()
+                    .set_connection_timeout(Some(self.connection_timeout))
+                    .set_response_timeout(Some(self.response_timeout));
+                ConnectionManager::new_with_config(self.client.clone(), config).await
+            })
             .await
             .map_err(|err| CacheError::Backend(format!("redis connection failed: {err}")))?;
-        *slot = Some(conn.clone());
-        Ok(conn)
+        Ok(manager.clone())
     }
 
     /// Reads one key from redis.
@@ -138,6 +159,10 @@ where
         &self,
         keys: &[String],
     ) -> CacheResult<HashMap<String, Option<StoredEntry<V>>>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
         let full_keys = keys
             .iter()
             .map(|key| self.prefixed_key(key))
@@ -149,9 +174,17 @@ where
             .await
             .map_err(|err| CacheError::Backend(format!("redis MGET failed: {err}")))?;
 
+        if raw_values.len() != keys.len() {
+            return Err(CacheError::Backend(format!(
+                "redis MGET returned {} values for {} keys",
+                raw_values.len(),
+                keys.len()
+            )));
+        }
+
         let mut values = HashMap::with_capacity(keys.len());
-        for (idx, key) in keys.iter().enumerate() {
-            let entry = match raw_values.get(idx).cloned().flatten() {
+        for (key, raw) in keys.iter().zip(raw_values) {
+            let entry = match raw {
                 Some(raw) => Some(StoredEntry {
                     value: Self::from_payload(&raw)?,
                     expire_at: Instant::now() + REDIS_READ_PLACEHOLDER_TTL,
@@ -180,6 +213,10 @@ where
 
     /// Writes multiple keys with pipeline PSETEX commands.
     pub async fn mset(&self, entries: HashMap<String, StoredEntry<V>>) -> CacheResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
         let mut pipe = redis::pipe();
         for (key, entry) in entries {
             let payload = Self::to_payload(entry.value)?;
@@ -233,6 +270,10 @@ where
 
     /// Deletes multiple keys from Redis.
     pub async fn mdel(&self, keys: &[String]) -> CacheResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+
         let full_keys: Vec<String> = keys.iter().map(|key| self.prefixed_key(key)).collect();
         let mut conn = self.connection().await?;
         let _: usize = conn
@@ -318,6 +359,10 @@ pub struct RedisBuilder<V> {
     url: String,
     /// Optional key prefix.
     key_prefix: String,
+    /// Timeout for establishing a connection.
+    connection_timeout: Duration,
+    /// Timeout for each command response.
+    response_timeout: Duration,
     /// Type marker.
     _marker: PhantomData<V>,
 }
@@ -328,6 +373,8 @@ impl<V> Default for RedisBuilder<V> {
         Self {
             url: "redis://127.0.0.1:6379".to_string(),
             key_prefix: String::new(),
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             _marker: PhantomData,
         }
     }
@@ -349,11 +396,34 @@ where
         self
     }
 
-    /// Builds redis backend and validates URL format.
+    /// Sets the timeout for establishing (and re-establishing) a connection.
+    pub fn connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = timeout;
+        self
+    }
+
+    /// Sets the timeout applied to each redis command response.
+    pub fn response_timeout(mut self, timeout: Duration) -> Self {
+        self.response_timeout = timeout;
+        self
+    }
+
+    /// Builds redis backend and validates URL format and timeouts.
     pub fn build(self) -> CacheResult<RedisBackend<V>> {
+        if self.connection_timeout.is_zero() || self.response_timeout.is_zero() {
+            return Err(CacheError::InvalidConfig(
+                "redis connection_timeout and response_timeout must be > 0".to_string(),
+            ));
+        }
+
         let client = redis::Client::open(self.url)
             .map_err(|err| CacheError::InvalidConfig(format!("invalid redis URL: {err}")))?;
-        Ok(RedisBackend::new(client, self.key_prefix))
+        Ok(RedisBackend::new(
+            client,
+            self.key_prefix,
+            self.connection_timeout,
+            self.response_timeout,
+        ))
     }
 }
 
@@ -422,6 +492,44 @@ mod tests {
     fn redis_builder_validates_url() {
         let backend = remote::redis::<String>().url("not-a-redis-url").build();
         assert!(backend.is_err());
+    }
+
+    #[test]
+    fn redis_builder_rejects_zero_timeouts() {
+        let zero_conn = remote::redis::<String>()
+            .connection_timeout(Duration::ZERO)
+            .build();
+        assert!(zero_conn.is_err());
+        let zero_resp = remote::redis::<String>()
+            .response_timeout(Duration::ZERO)
+            .build();
+        assert!(zero_resp.is_err());
+    }
+
+    #[tokio::test]
+    async fn redis_backend_empty_batches_are_noops() {
+        let backend = remote::redis::<String>()
+            .url("redis://127.0.0.1:1")
+            .build()
+            .unwrap();
+
+        // Must not touch the network (the URL above is unreachable).
+        assert!(backend.mget(&[]).await.unwrap().is_empty());
+        backend.mset(HashMap::new()).await.unwrap();
+        backend.mdel(&[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redis_backend_connect_failure_is_not_cached() {
+        let backend = remote::redis::<String>()
+            .url("redis://127.0.0.1:1")
+            .connection_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+
+        assert!(backend.get("k").await.is_err());
+        // A second call must retry connecting rather than reuse a poisoned state.
+        assert!(backend.get("k").await.is_err());
     }
 
     #[tokio::test]
