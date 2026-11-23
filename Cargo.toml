@@ -1,6 +1,6 @@
 [package]
 name = "accelerator"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "MVP multi-level cache runtime with singleflight load de-duplication"

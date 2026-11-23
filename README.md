@@ -56,7 +56,7 @@ Use from crates.io (recommended):
 
 ```toml
 [dependencies]
-accelerator = "0.1.0"
+accelerator = "0.1.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
