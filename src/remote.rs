@@ -77,12 +77,12 @@ where
         }
     }
 
-    /// Applies configured key prefix.
-    fn prefixed_key(&self, key: &str) -> String {
+    /// Applies configured key prefix without extra allocation when prefix is empty.
+    fn prefixed_key<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
         if self.key_prefix.is_empty() {
-            key.to_string()
+            std::borrow::Cow::Borrowed(key)
         } else {
-            format!("{}:{}", self.key_prefix, key)
+            std::borrow::Cow::Owned(format!("{}:{key}", self.key_prefix))
         }
     }
 
@@ -111,10 +111,13 @@ where
 
     /// Converts absolute expiration time to redis millisecond TTL.
     fn ttl_ms(expire_at: Instant) -> u64 {
-        expire_at
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1) as u64
+        u64::try_from(
+            expire_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1),
+        )
+        .unwrap_or(u64::MAX)
     }
 
     /// Returns the shared auto-reconnecting connection, creating it on first use.
@@ -139,7 +142,7 @@ where
         let full_key = self.prefixed_key(key);
         let mut conn = self.connection().await?;
         let raw: Option<Vec<u8>> = conn
-            .get(&full_key)
+            .get(full_key.as_ref())
             .await
             .map_err(|err| CacheError::Backend(format!("redis GET failed: {err}")))?;
 
@@ -165,7 +168,7 @@ where
 
         let full_keys = keys
             .iter()
-            .map(|key| self.prefixed_key(key))
+            .map(|key| self.prefixed_key(key).into_owned())
             .collect::<Vec<_>>();
 
         let mut conn = self.connection().await?;
@@ -205,7 +208,7 @@ where
 
         let mut conn = self.connection().await?;
         let _: () = conn
-            .pset_ex(&full_key, payload, ttl_ms)
+            .pset_ex(full_key.as_ref(), payload, ttl_ms)
             .await
             .map_err(|err| CacheError::Backend(format!("redis PSETEX failed: {err}")))?;
         Ok(())
@@ -223,7 +226,7 @@ where
             let ttl_ms = Self::ttl_ms(entry.expire_at);
             let full_key = self.prefixed_key(&key);
 
-            pipe.pset_ex(full_key, payload, ttl_ms).ignore();
+            pipe.pset_ex(full_key.as_ref(), payload, ttl_ms).ignore();
         }
 
         let mut conn = self.connection().await?;
@@ -244,15 +247,19 @@ where
         Ok(())
     }
 
-    /// Subscribes to a Redis Pub/Sub channel.
+    /// Subscribes to a Redis Pub/Sub channel with connection and response timeouts.
     pub async fn subscribe(&self, channel: &str) -> CacheResult<redis::aio::PubSub> {
         let mut pubsub =
-            self.client.get_async_pubsub().await.map_err(|err| {
-                CacheError::Backend(format!("redis pubsub connect failed: {err}"))
-            })?;
-        pubsub
-            .subscribe(channel)
+            tokio::time::timeout(self.connection_timeout, self.client.get_async_pubsub())
+                .await
+                .map_err(|_| CacheError::Timeout("redis_pubsub_connect"))?
+                .map_err(|err| {
+                    CacheError::Backend(format!("redis pubsub connect failed: {err}"))
+                })?;
+
+        tokio::time::timeout(self.response_timeout, pubsub.subscribe(channel))
             .await
+            .map_err(|_| CacheError::Timeout("redis_subscribe"))?
             .map_err(|err| CacheError::Backend(format!("redis SUBSCRIBE failed: {err}")))?;
         Ok(pubsub)
     }
@@ -262,7 +269,7 @@ where
         let full_key = self.prefixed_key(key);
         let mut conn = self.connection().await?;
         let _: usize = conn
-            .del(&full_key)
+            .del(full_key.as_ref())
             .await
             .map_err(|err| CacheError::Backend(format!("redis DEL failed: {err}")))?;
         Ok(())
@@ -274,7 +281,10 @@ where
             return Ok(());
         }
 
-        let full_keys: Vec<String> = keys.iter().map(|key| self.prefixed_key(key)).collect();
+        let full_keys: Vec<String> = keys
+            .iter()
+            .map(|key| self.prefixed_key(key).into_owned())
+            .collect();
         let mut conn = self.connection().await?;
         let _: usize = conn
             .del(full_keys)
@@ -302,9 +312,7 @@ impl InvalidationSubscriber for RedisSubscriber {
             stream.next().await
         };
 
-        let Some(msg) = msg else {
-            return None;
-        };
+        let msg = msg?;
 
         Some(msg.get_payload::<String>().map_err(|err| {
             CacheError::Backend(format!("redis pubsub payload decode failed: {err}"))
@@ -460,14 +468,12 @@ mod tests {
     }
 
     async fn redis_ready(url: &str) -> bool {
-        let client = match redis::Client::open(url) {
-            Ok(client) => client,
-            Err(_) => return false,
+        let Ok(client) = redis::Client::open(url) else {
+            return false;
         };
 
-        let mut conn = match client.get_multiplexed_async_connection().await {
-            Ok(conn) => conn,
-            Err(_) => return false,
+        let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+            return false;
         };
 
         conn.ping::<String>().await.is_ok()
@@ -532,6 +538,13 @@ mod tests {
         assert!(backend.get("k").await.is_err());
     }
 
+    fn test_entry(value: StoredValue<String>) -> StoredEntry<String> {
+        StoredEntry {
+            value,
+            expire_at: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
     #[tokio::test]
     async fn redis_backend_roundtrip_and_batch_ops() {
         let Some(backend) = redis_backend_or_skip("redis_backend_roundtrip_and_batch_ops").await
@@ -540,41 +553,21 @@ mod tests {
         };
 
         backend
-            .set(
-                "k1",
-                StoredEntry {
-                    value: StoredValue::Value("v1".to_string()),
-                    expire_at: Instant::now() + Duration::from_secs(30),
-                },
-            )
+            .set("k1", test_entry(StoredValue::Value("v1".to_string())))
             .await
             .unwrap();
         backend
-            .set(
-                "k_null",
-                StoredEntry {
-                    value: StoredValue::Null,
-                    expire_at: Instant::now() + Duration::from_secs(30),
-                },
-            )
+            .set("k_null", test_entry(StoredValue::Null))
             .await
             .unwrap();
 
-        let mut batch_entries = HashMap::new();
-        batch_entries.insert(
-            "k2".to_string(),
-            StoredEntry {
-                value: StoredValue::Value("v2".to_string()),
-                expire_at: Instant::now() + Duration::from_secs(30),
-            },
-        );
-        batch_entries.insert(
-            "k3".to_string(),
-            StoredEntry {
-                value: StoredValue::Null,
-                expire_at: Instant::now() + Duration::from_secs(30),
-            },
-        );
+        let batch_entries = HashMap::from([
+            (
+                "k2".to_string(),
+                test_entry(StoredValue::Value("v2".to_string())),
+            ),
+            ("k3".to_string(), test_entry(StoredValue::Null)),
+        ]);
         backend.mset(batch_entries).await.unwrap();
 
         let value = backend.get("k1").await.unwrap().unwrap();
@@ -597,15 +590,10 @@ mod tests {
 
         backend.del("k1").await.unwrap();
         assert!(backend.get("k1").await.unwrap().is_none());
-        backend
-            .mdel(&["k2".to_string(), "k3".to_string(), "k_null".to_string()])
-            .await
-            .unwrap();
-        let after_delete = backend
-            .mget(&["k2".to_string(), "k3".to_string(), "k_null".to_string()])
-            .await
-            .unwrap();
-        assert!(after_delete.values().all(|entry| entry.is_none()));
+        let del_keys = ["k2".to_string(), "k3".to_string(), "k_null".to_string()];
+        backend.mdel(&del_keys).await.unwrap();
+        let after_delete = backend.mget(&del_keys).await.unwrap();
+        assert!(after_delete.values().all(Option::is_none));
     }
 
     #[tokio::test]

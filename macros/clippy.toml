@@ -1,0 +1,8 @@
+# Proc-macro crate Clippy thresholds.
+cognitive-complexity-threshold = 12
+excessive-nesting-threshold = 4
+too-many-lines-threshold = 60
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true

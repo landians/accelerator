@@ -50,13 +50,13 @@ impl Loader<u64, DbUser> for PgUserLoader {
         let row = sqlx::query_as::<_, (i64, String)>(
             "SELECT id, name FROM accelerator_users WHERE id = $1",
         )
-        .bind(*key as i64)
+        .bind((*key).cast_signed())
         .fetch_optional(&self.pool)
         .await
         .map_err(|err| CacheError::Loader(format!("sqlx load failed: {err}")))?;
 
         Ok(row.map(|(id, name)| DbUser {
-            id: id as u64,
+            id: id.cast_unsigned(),
             name,
         }))
     }
@@ -70,7 +70,10 @@ impl MLoader<u64, DbUser> for PgUserLoader {
             return Ok(HashMap::new());
         }
 
-        let ids = keys.iter().map(|key| *key as i64).collect::<Vec<_>>();
+        let ids = keys
+            .iter()
+            .map(|key| (*key).cast_signed())
+            .collect::<Vec<_>>();
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT id, name FROM accelerator_users WHERE id = ANY($1::bigint[])",
         )
@@ -82,9 +85,9 @@ impl MLoader<u64, DbUser> for PgUserLoader {
         let mut found = HashMap::with_capacity(rows.len());
         for (id, name) in rows {
             found.insert(
-                id as u64,
+                id.cast_unsigned(),
                 DbUser {
-                    id: id as u64,
+                    id: id.cast_unsigned(),
                     name,
                 },
             );
@@ -111,14 +114,12 @@ fn postgres_dsn() -> String {
 }
 
 async fn redis_ready(url: &str) -> bool {
-    let client = match redis::Client::open(url) {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = redis::Client::open(url) else {
+        return false;
     };
 
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(conn) => conn,
-        Err(_) => return false,
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return false;
     };
 
     conn.ping::<String>().await.is_ok()
@@ -157,57 +158,42 @@ async fn skip_if_stack_unavailable(test_name: &str) -> Option<(String, PgPool)> 
     Some((redis, pg_client))
 }
 
-#[tokio::test]
-async fn cache_component_works_with_redis_and_postgres_loader() {
-    let Some((redis, pg_pool)) =
-        skip_if_stack_unavailable("cache_component_works_with_redis_and_postgres_loader").await
-    else {
-        return;
-    };
-
+async fn seed_stack_users(pg_pool: &PgPool, user_1: i64, user_2: i64) {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS accelerator_users (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
     )
-    .execute(&pg_pool)
+    .execute(pg_pool)
     .await
     .unwrap();
 
-    let user_1 = 91_001_i64;
-    let user_2 = 91_002_i64;
+    for (id, name) in [(user_1, "alice-v1"), (user_2, "bob-v1")] {
+        sqlx::query(
+            "INSERT INTO accelerator_users(id, name) VALUES($1, $2)
+             ON CONFLICT(id) DO UPDATE SET name = EXCLUDED.name",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(pg_pool)
+        .await
+        .unwrap();
+    }
+}
 
-    sqlx::query(
-        "INSERT INTO accelerator_users(id, name) VALUES($1, $2)
-         ON CONFLICT(id) DO UPDATE SET name = EXCLUDED.name",
-    )
-    .bind(user_1)
-    .bind("alice-v1")
-    .execute(&pg_pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO accelerator_users(id, name) VALUES($1, $2)
-         ON CONFLICT(id) DO UPDATE SET name = EXCLUDED.name",
-    )
-    .bind(user_2)
-    .bind("bob-v1")
-    .execute(&pg_pool)
-    .await
-    .unwrap();
-
-    let scope = unique_scope("stack-it");
-    let area = format!("area-{scope}");
+fn build_stack_cache(
+    redis: String,
+    area: String,
+    scope: String,
+    loader: PgUserLoader,
+) -> accelerator::LevelCache<u64, DbUser, PgUserLoader> {
     let local_backend = local::moka::<DbUser>().max_capacity(128).build().unwrap();
     let remote_backend = remote::redis::<DbUser>()
         .url(redis)
-        .key_prefix(scope.clone())
+        .key_prefix(scope)
         .build()
         .unwrap();
 
-    let loader = PgUserLoader::new(pg_pool.clone());
-    let loader_probe = loader.clone();
-
-    let cache = LevelCacheBuilder::<u64, DbUser, PgUserLoader>::new()
-        .area(area.clone())
+    LevelCacheBuilder::<u64, DbUser, PgUserLoader>::new()
+        .area(area)
         .mode(CacheMode::Both)
         .local(local_backend)
         .remote(remote_backend)
@@ -217,19 +203,33 @@ async fn cache_component_works_with_redis_and_postgres_loader() {
         .remote_ttl(Duration::from_secs(120))
         .null_ttl(Duration::from_secs(10))
         .build()
-        .unwrap();
+        .unwrap()
+}
 
-    let first = cache
-        .get(&(user_1 as u64), &ReadOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        first,
-        Some(DbUser {
-            id: user_1 as u64,
-            name: "alice-v1".to_string()
-        })
-    );
+#[tokio::test]
+async fn cache_component_works_with_redis_and_postgres_loader() {
+    let Some((redis, pg_pool)) =
+        skip_if_stack_unavailable("cache_component_works_with_redis_and_postgres_loader").await
+    else {
+        return;
+    };
+
+    let (user_1, user_2) = (91_001_i64, 91_002_i64);
+    let (uid_1, uid_2) = (user_1.cast_unsigned(), user_2.cast_unsigned());
+    seed_stack_users(&pg_pool, user_1, user_2).await;
+
+    let scope = unique_scope("stack-it");
+    let area = format!("area-{scope}");
+    let loader = PgUserLoader::new(pg_pool.clone());
+    let loader_probe = loader.clone();
+    let cache = build_stack_cache(redis, area.clone(), scope, loader);
+
+    let expected_alice = Some(DbUser {
+        id: uid_1,
+        name: "alice-v1".to_string(),
+    });
+    let opts = ReadOptions::default();
+    assert_eq!(cache.get(&uid_1, &opts).await.unwrap(), expected_alice);
     assert_eq!(loader_probe.load_calls(), 1);
 
     sqlx::query("UPDATE accelerator_users SET name = $2 WHERE id = $1")
@@ -239,38 +239,18 @@ async fn cache_component_works_with_redis_and_postgres_loader() {
         .await
         .unwrap();
 
-    let second = cache
-        .get(&(user_1 as u64), &ReadOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        second,
-        Some(DbUser {
-            id: user_1 as u64,
-            name: "alice-v1".to_string()
-        })
-    );
+    assert_eq!(cache.get(&uid_1, &opts).await.unwrap(), expected_alice);
     assert_eq!(loader_probe.load_calls(), 1);
 
     let batch = cache
-        .mget(
-            &[user_1 as u64, user_2 as u64, 91_003_u64],
-            &ReadOptions::default(),
-        )
+        .mget(&[uid_1, uid_2, 91_003_u64], &opts)
         .await
         .unwrap();
-
+    assert_eq!(batch.get(&uid_1).cloned().flatten(), expected_alice);
     assert_eq!(
-        batch.get(&(user_1 as u64)).cloned().flatten(),
+        batch.get(&uid_2).cloned().flatten(),
         Some(DbUser {
-            id: user_1 as u64,
-            name: "alice-v1".to_string()
-        })
-    );
-    assert_eq!(
-        batch.get(&(user_2 as u64)).cloned().flatten(),
-        Some(DbUser {
-            id: user_2 as u64,
+            id: uid_2,
             name: "bob-v1".to_string()
         })
     );
@@ -278,27 +258,21 @@ async fn cache_component_works_with_redis_and_postgres_loader() {
     assert_eq!(loader_probe.mload_calls(), 1);
 
     let otel = cache.otel_metric_points();
-    assert!(!otel.is_empty());
+    assert_eq!(otel.len(), 16);
     assert!(
         otel.iter()
-            .all(|point| { point.attributes == vec![("area", area.clone())] })
+            .all(|p| p.attributes == vec![("area", area.clone())])
     );
 
-    cache.del(&(user_1 as u64)).await.unwrap();
-    let after_del = cache
-        .get(
-            &(user_1 as u64),
-            &ReadOptions {
-                allow_stale: false,
-                disable_load: true,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(after_del, None);
+    cache.del(&uid_1).await.unwrap();
+    let no_load = ReadOptions {
+        allow_stale: false,
+        disable_load: true,
+    };
+    assert_eq!(cache.get(&uid_1, &no_load).await.unwrap(), None);
 
     sqlx::query("DELETE FROM accelerator_users WHERE id = ANY($1::bigint[])")
-        .bind(&vec![user_1, user_2])
+        .bind(vec![user_1, user_2])
         .execute(&pg_pool)
         .await
         .unwrap();

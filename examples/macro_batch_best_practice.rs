@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,25 +22,33 @@ struct UserRepo {
 }
 
 impl UserRepo {
-    async fn batch_find(&self, user_ids: &[u64]) -> CacheResult<HashMap<u64, Option<User>>> {
-        let table = self.table.lock().unwrap();
+    fn batch_find(&self, user_ids: &[u64]) -> HashMap<u64, Option<User>> {
+        let table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut values = HashMap::with_capacity(user_ids.len());
         for user_id in user_ids {
             values.insert(*user_id, table.get(user_id).cloned());
         }
-        Ok(values)
+        values
     }
 
-    async fn batch_delete(&self, user_ids: &[u64]) -> CacheResult<()> {
-        let mut table = self.table.lock().unwrap();
+    fn batch_delete(&self, user_ids: &[u64]) {
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for user_id in user_ids {
             table.remove(user_id);
         }
-        Ok(())
     }
 
     fn seed(&self, user: User) {
-        self.table.lock().unwrap().insert(user.id, user);
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user.id, user);
     }
 }
 
@@ -54,12 +64,13 @@ impl UserService {
 
     #[cacheable_batch(cache = self.cache, keys = user_ids, allow_stale = false)]
     async fn batch_get(&self, user_ids: Vec<u64>) -> CacheResult<HashMap<u64, Option<User>>> {
-        self.repo.batch_find(&user_ids).await
+        Ok(self.repo.batch_find(&user_ids))
     }
 
     #[cache_evict_batch(cache = self.cache, keys = user_ids, before = false)]
     async fn batch_delete(&self, user_ids: Vec<u64>) -> CacheResult<()> {
-        self.repo.batch_delete(&user_ids).await
+        self.repo.batch_delete(&user_ids);
+        Ok(())
     }
 }
 

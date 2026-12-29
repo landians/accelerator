@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -127,7 +129,7 @@ fn read_current_mean(path: &Path) -> Result<f64, String> {
     value
         .get("mean")
         .and_then(|mean| mean.get("point_estimate"))
-        .and_then(|v| v.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .ok_or_else(|| format!("missing mean.point_estimate in {}", path.to_string_lossy()))
 }
 
@@ -166,7 +168,7 @@ fn load_current(criterion_dir: &Path) -> Result<BTreeMap<String, f64>, String> {
     Ok(current)
 }
 
-fn run(args: CliArgs) -> Result<(), String> {
+fn run(args: &CliArgs) -> Result<(), String> {
     if !args.baseline.exists() {
         return Err(format!(
             "baseline file not found: {}",
@@ -241,7 +243,7 @@ fn main() {
         std::process::exit(2);
     });
 
-    if let Err(err) = run(args) {
+    if let Err(err) = run(&args) {
         eprintln!("error: {err}");
         std::process::exit(1);
     }

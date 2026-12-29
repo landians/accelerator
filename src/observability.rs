@@ -22,72 +22,58 @@ pub struct OtelMetricPoint {
 
 /// Returns stable metric points for exporter adapters.
 pub fn metric_points(snapshot: &CacheMetricsSnapshot) -> Vec<MetricPoint> {
-    vec![
-        MetricPoint {
-            name: "accelerator_cache_local_hit_total",
-            value: snapshot.local_hit,
-        },
-        MetricPoint {
-            name: "accelerator_cache_local_miss_total",
-            value: snapshot.local_miss,
-        },
-        MetricPoint {
-            name: "accelerator_cache_remote_hit_total",
-            value: snapshot.remote_hit,
-        },
-        MetricPoint {
-            name: "accelerator_cache_remote_miss_total",
-            value: snapshot.remote_miss,
-        },
-        MetricPoint {
-            name: "accelerator_cache_load_total",
-            value: snapshot.load_total,
-        },
-        MetricPoint {
-            name: "accelerator_cache_load_success_total",
-            value: snapshot.load_success,
-        },
-        MetricPoint {
-            name: "accelerator_cache_load_timeout_total",
-            value: snapshot.load_timeout,
-        },
-        MetricPoint {
-            name: "accelerator_cache_load_error_total",
-            value: snapshot.load_error,
-        },
-        MetricPoint {
-            name: "accelerator_cache_stale_fallback_total",
-            value: snapshot.stale_fallback,
-        },
-        MetricPoint {
-            name: "accelerator_cache_refresh_attempts_total",
-            value: snapshot.refresh_attempts,
-        },
-        MetricPoint {
-            name: "accelerator_cache_refresh_success_total",
-            value: snapshot.refresh_success,
-        },
-        MetricPoint {
-            name: "accelerator_cache_refresh_failures_total",
-            value: snapshot.refresh_failures,
-        },
-        MetricPoint {
-            name: "accelerator_cache_invalidation_publish_total",
-            value: snapshot.invalidation_publish,
-        },
-        MetricPoint {
-            name: "accelerator_cache_invalidation_publish_failures_total",
-            value: snapshot.invalidation_publish_failures,
-        },
-        MetricPoint {
-            name: "accelerator_cache_invalidation_receive_total",
-            value: snapshot.invalidation_receive,
-        },
-        MetricPoint {
-            name: "accelerator_cache_invalidation_receive_failures_total",
-            value: snapshot.invalidation_receive_failures,
-        },
-    ]
+    let pairs = [
+        ("accelerator_cache_local_hit_total", snapshot.local_hit),
+        ("accelerator_cache_local_miss_total", snapshot.local_miss),
+        ("accelerator_cache_remote_hit_total", snapshot.remote_hit),
+        ("accelerator_cache_remote_miss_total", snapshot.remote_miss),
+        ("accelerator_cache_load_total", snapshot.load_total),
+        (
+            "accelerator_cache_load_success_total",
+            snapshot.load_success,
+        ),
+        (
+            "accelerator_cache_load_timeout_total",
+            snapshot.load_timeout,
+        ),
+        ("accelerator_cache_load_error_total", snapshot.load_error),
+        (
+            "accelerator_cache_stale_fallback_total",
+            snapshot.stale_fallback,
+        ),
+        (
+            "accelerator_cache_refresh_attempts_total",
+            snapshot.refresh_attempts,
+        ),
+        (
+            "accelerator_cache_refresh_success_total",
+            snapshot.refresh_success,
+        ),
+        (
+            "accelerator_cache_refresh_failures_total",
+            snapshot.refresh_failures,
+        ),
+        (
+            "accelerator_cache_invalidation_publish_total",
+            snapshot.invalidation_publish,
+        ),
+        (
+            "accelerator_cache_invalidation_publish_failures_total",
+            snapshot.invalidation_publish_failures,
+        ),
+        (
+            "accelerator_cache_invalidation_receive_total",
+            snapshot.invalidation_receive,
+        ),
+        (
+            "accelerator_cache_invalidation_receive_failures_total",
+            snapshot.invalidation_receive_failures,
+        ),
+    ];
+    pairs
+        .into_iter()
+        .map(|(name, value)| MetricPoint { name, value })
+        .collect()
 }
 
 /// Converts metrics snapshot into OpenTelemetry-friendly points.

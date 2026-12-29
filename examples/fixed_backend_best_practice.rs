@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout)]
+
 use std::time::Duration;
 
 use accelerator::builder::LevelCacheBuilder;
@@ -15,14 +17,12 @@ struct UserProfile {
 
 /// Verifies that redis is reachable before running the example.
 async fn redis_ready(url: &str) -> bool {
-    let client = match redis::Client::open(url) {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = redis::Client::open(url) else {
+        return false;
     };
 
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(conn) => conn,
-        Err(_) => return false,
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return false;
     };
 
     conn.ping::<String>().await.is_ok()

@@ -76,8 +76,11 @@ async fn cacheable_propagate_on_set_error_returns_cache_error() {
 async fn cacheable_cache_none_true_writes_null_value() {
     let harness = CacheableHarness::new();
 
-    let result = harness.get_none_with_cache(24).await.unwrap();
-    assert_eq!(result, None);
+    let first = harness.get_none_with_cache(24).await.unwrap();
+    let second = harness.get_none_with_cache(24).await.unwrap();
+    assert_eq!(first, None);
+    assert_eq!(second, None);
+    // Second call must hit the negative cache without re-running business logic.
     assert_eq!(harness.hits_none_true(), 1);
     assert_eq!(harness.cache.set_calls(), 1);
 }
@@ -86,8 +89,10 @@ async fn cacheable_cache_none_true_writes_null_value() {
 async fn cacheable_cache_none_false_skips_null_write() {
     let harness = CacheableHarness::new();
 
-    let result = harness.get_none_without_cache(25).await.unwrap();
-    assert_eq!(result, None);
-    assert_eq!(harness.hits_none_false(), 1);
+    let first = harness.get_none_without_cache(25).await.unwrap();
+    let second = harness.get_none_without_cache(25).await.unwrap();
+    assert_eq!(first, None);
+    assert_eq!(second, None);
+    assert_eq!(harness.hits_none_false(), 2);
     assert_eq!(harness.cache.set_calls(), 0);
 }

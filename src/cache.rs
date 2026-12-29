@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -22,8 +22,22 @@ use crate::error::{CacheError, CacheResult};
 use crate::loader::{MLoader, NoopLoader};
 use crate::{local, remote};
 
+/// Monotonic instance counter used to tag invalidation broadcasts so nodes skip self-echoes.
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Converts business key `K` to encoded storage key suffix.
 pub type KeyConverter<K> = Arc<dyn Fn(&K) -> String + Send + Sync>;
+
+/// Result of a cache-only lookup that distinguishes negative hits from misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookup<V> {
+    /// Fresh cache hit (`Some(v)` for a value, `None` for a cached negative entry).
+    Hit(Option<V>),
+    /// Cache miss with no fresh entry and no stale candidate.
+    Miss,
+    /// Expired local entry retained for stale fallback when a subsequent load fails.
+    Stale(Option<V>),
+}
 
 /// Per-request read switches.
 #[derive(Debug, Clone, Copy, Default)]
@@ -73,6 +87,7 @@ pub struct CacheMetricsSnapshot {
 
 /// Read-only runtime diagnostic snapshot for troubleshooting.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Diagnostic snapshot exposes independent runtime readiness flags.
 pub struct CacheDiagnosticSnapshot {
     /// Effective cache configuration.
     pub config: CacheConfig,
@@ -212,6 +227,9 @@ struct InvalidationMessage {
     area: String,
     /// Encoded keys to invalidate.
     keys: Vec<String>,
+    /// Publisher instance identifier used to skip self-echoes.
+    #[serde(default)]
+    origin: Option<u64>,
 }
 
 /// Multi-level cache with pluggable local/remote backends.
@@ -229,19 +247,21 @@ pub struct LevelCache<
     RB: RemoteBackend<V>,
 {
     /// Runtime cache configuration.
-    pub(crate) config: CacheConfig,
+    pub(crate) config: Arc<CacheConfig>,
     /// Local in-memory backend (optional by mode).
     pub(crate) local: Option<LB>,
     /// Remote redis backend (optional by mode).
     pub(crate) remote: Option<RB>,
     /// Source-of-truth loader.
-    pub(crate) loader: Option<LD>,
+    pub(crate) loader: Option<Arc<LD>>,
     /// Business-key encoder.
     pub(crate) key_converter: KeyConverter<K>,
     /// Singleflight group for miss deduplication.
     singleflight: Arc<SingleFlight<String, CacheResult<Option<V>>>>,
     /// Runtime metrics.
     metrics: Arc<CacheMetrics>,
+    /// Unique per-instance identifier for invalidation broadcast filtering.
+    instance_id: u64,
     /// Marks whether invalidation listener has been started.
     invalidation_listener_started: AtomicBool,
     /// Join handle for invalidation listener background task.
@@ -264,17 +284,20 @@ where
         loader: Option<LD>,
         key_converter: KeyConverter<K>,
     ) -> Self {
-        Self {
-            config,
+        let cache = Self {
+            config: Arc::new(config),
             local,
             remote,
-            loader,
+            loader: loader.map(Arc::new),
             key_converter,
             singleflight: Arc::new(SingleFlight::new()),
             metrics: Arc::new(CacheMetrics::default()),
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             invalidation_listener_started: AtomicBool::new(false),
             invalidation_listener_task: Mutex::new(None),
-        }
+        };
+        cache.start_invalidation_listener();
+        cache
     }
 
     /// Returns cache configuration.
@@ -290,7 +313,7 @@ where
     /// Returns a read-only runtime snapshot for diagnosis and debugging.
     pub fn diagnostic_snapshot(&self) -> CacheDiagnosticSnapshot {
         CacheDiagnosticSnapshot {
-            config: self.config.clone(),
+            config: (*self.config).clone(),
             metrics: self.metrics_snapshot(),
             local_backend_ready: self.local.is_some(),
             remote_backend_ready: self.remote.is_some(),
@@ -312,38 +335,11 @@ where
     /// Reads one key from cache layers and falls back to loader on miss.
     #[instrument(name = "cache.get", skip_all, fields(area = %self.config.area))]
     pub async fn get(&self, key: &K, options: &ReadOptions) -> CacheResult<Option<V>> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
         let encoded_key = self.encoded_key(key);
 
-        let result = async {
-            let stale_candidate = self.read_local_stale_value(&encoded_key).await?;
-
-            if let Some(local_entry) = self.read_local_value(&encoded_key).await? {
-                let expire_at = local_entry.expire_at;
-                let value = Self::entry_to_value(local_entry);
-                self.refresh_ahead_if_needed(key, &encoded_key, expire_at, options)
-                    .await;
-                return Ok(value);
-            }
-
-            if let Some(value) = self
-                .read_remote_value_and_backfill_local(&encoded_key)
-                .await?
-            {
-                return Ok(value);
-            }
-
-            if options.disable_load || self.loader.is_none() {
-                return Ok(None);
-            }
-
-            match self.load_on_miss(key, &encoded_key).await {
-                Ok(value) => Ok(value),
-                Err(err) => self.stale_fallback_or_error(err, stale_candidate, options),
-            }
-        }
-        .await;
+        let result = self.get_inner(key, &encoded_key, options).await;
 
         let result_tag = match &result {
             Ok(Some(_)) => "ok_some",
@@ -354,6 +350,144 @@ where
         result
     }
 
+    async fn get_inner(
+        &self,
+        key: &K,
+        encoded_key: &str,
+        options: &ReadOptions,
+    ) -> CacheResult<Option<V>> {
+        let (local_hit, stale_candidate) = self.probe_local(encoded_key, *options).await?;
+        if let Some(local_entry) = local_hit {
+            let expire_at = local_entry.expire_at;
+            let value = Self::entry_to_value(local_entry);
+            self.refresh_ahead_if_needed(key, encoded_key, expire_at, *options);
+            return Ok(value);
+        }
+
+        if let Some(value) = self
+            .read_remote_value_and_backfill_local(encoded_key)
+            .await?
+        {
+            return Ok(value);
+        }
+
+        if options.disable_load || self.loader.is_none() {
+            return Ok(None);
+        }
+
+        match self.load_on_miss(key, encoded_key).await {
+            Ok(value) => Ok(value),
+            Err(err) => self.stale_fallback_or_error(err, stale_candidate, *options),
+        }
+    }
+
+    /// Reads one key from cache layers without invoking the configured loader.
+    ///
+    /// Unlike `get`, this distinguishes a cached negative hit (`CacheLookup::Hit(None)`),
+    /// a retained expired entry (`CacheLookup::Stale`), and a true miss (`CacheLookup::Miss`).
+    #[instrument(name = "cache.lookup", skip_all, fields(area = %self.config.area))]
+    pub async fn lookup(&self, key: &K, options: &ReadOptions) -> CacheResult<CacheLookup<V>> {
+        self.start_invalidation_listener();
+        let started = Instant::now();
+        let encoded_key = self.encoded_key(key);
+
+        let result = self.lookup_inner(key, &encoded_key, options).await;
+
+        let result_tag = match &result {
+            Ok(CacheLookup::Hit(_)) => "ok_hit",
+            Ok(CacheLookup::Stale(_)) => "ok_stale",
+            Ok(CacheLookup::Miss) => "ok_miss",
+            Err(_) => "error",
+        };
+        self.log_operation("lookup", started, result_tag, result.as_ref().err());
+        result
+    }
+
+    async fn lookup_inner(
+        &self,
+        key: &K,
+        encoded_key: &str,
+        options: &ReadOptions,
+    ) -> CacheResult<CacheLookup<V>> {
+        let (local_hit, stale_candidate) = self.probe_local(encoded_key, *options).await?;
+        if let Some(local_entry) = local_hit {
+            let expire_at = local_entry.expire_at;
+            let value = Self::entry_to_value(local_entry);
+            self.refresh_ahead_if_needed(key, encoded_key, expire_at, *options);
+            return Ok(CacheLookup::Hit(value));
+        }
+
+        if let Some(value) = self
+            .read_remote_value_and_backfill_local(encoded_key)
+            .await?
+        {
+            return Ok(CacheLookup::Hit(value));
+        }
+
+        match stale_candidate {
+            StaleCandidate::Present(value) => Ok(CacheLookup::Stale(value)),
+            StaleCandidate::Missing => Ok(CacheLookup::Miss),
+        }
+    }
+
+    /// Reads multiple keys from cache layers without invoking the configured loader.
+    ///
+    /// Distinguishes negative cache hits from misses and preserves stale candidates
+    /// when `stale_on_error` and `options.allow_stale` are enabled.
+    #[instrument(name = "cache.mlookup", skip_all, fields(area = %self.config.area, size = keys.len()))]
+    pub async fn mlookup(
+        &self,
+        keys: &[K],
+        options: &ReadOptions,
+    ) -> CacheResult<HashMap<K, CacheLookup<V>>> {
+        self.start_invalidation_listener();
+        let started = Instant::now();
+        let encoded_pairs = self.dedup_encoded_pairs(keys);
+
+        let result = self.mlookup_inner(encoded_pairs, *options).await;
+
+        let result_tag = match &result {
+            Ok(values) if values.is_empty() => "ok_empty",
+            Ok(_) => "ok",
+            Err(_) => "error",
+        };
+        self.log_operation("mlookup", started, result_tag, result.as_ref().err());
+        result
+    }
+
+    async fn mlookup_inner(
+        &self,
+        encoded_pairs: Vec<(K, String)>,
+        options: ReadOptions,
+    ) -> CacheResult<HashMap<K, CacheLookup<V>>> {
+        let mut hit_values = HashMap::with_capacity(encoded_pairs.len());
+        let mut stale_candidates = HashMap::new();
+        let mut misses = self
+            .fill_from_local(
+                encoded_pairs,
+                &mut hit_values,
+                &mut stale_candidates,
+                options,
+            )
+            .await?;
+        misses = self
+            .fill_from_remote_and_backfill_local(misses, &mut hit_values)
+            .await?;
+
+        let mut lookups = HashMap::with_capacity(hit_values.len() + misses.len());
+        for (key, value) in hit_values {
+            lookups.insert(key, CacheLookup::Hit(value));
+        }
+        for (key, _) in misses {
+            let entry = match stale_candidates.remove(&key) {
+                Some(stale) => CacheLookup::Stale(stale),
+                None => CacheLookup::Miss,
+            };
+            lookups.insert(key, entry);
+        }
+        Ok(lookups)
+    }
+
     /// Reads multiple keys and returns a per-key optional value map.
     #[instrument(name = "cache.mget", skip_all, fields(area = %self.config.area, size = keys.len()))]
     pub async fn mget(
@@ -361,30 +495,11 @@ where
         keys: &[K],
         options: &ReadOptions,
     ) -> CacheResult<HashMap<K, Option<V>>> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
-        let encoded_pairs = keys
-            .iter()
-            .map(|key| (key.clone(), self.encoded_key(key)))
-            .collect::<Vec<_>>();
+        let encoded_pairs = self.dedup_encoded_pairs(keys);
 
-        let result = async {
-            let mut values = HashMap::with_capacity(keys.len());
-            let mut misses = self.fill_from_local(encoded_pairs, &mut values).await?;
-            misses = self
-                .fill_from_remote_and_backfill_local(misses, &mut values)
-                .await?;
-
-            if misses.is_empty() || options.disable_load || self.loader.is_none() {
-                Self::fill_none_for_misses(&mut values, misses);
-                return Ok(values);
-            }
-
-            self.load_misses_with_batch_loader(misses, &mut values)
-                .await?;
-            Ok(values)
-        }
-        .await;
+        let result = self.mget_inner(encoded_pairs, *options).await;
 
         let result_tag = match &result {
             Ok(values) if values.is_empty() => "ok_empty",
@@ -395,13 +510,56 @@ where
         result
     }
 
+    async fn mget_inner(
+        &self,
+        encoded_pairs: Vec<(K, String)>,
+        options: ReadOptions,
+    ) -> CacheResult<HashMap<K, Option<V>>> {
+        let mut values = HashMap::with_capacity(encoded_pairs.len());
+        let mut stale_candidates = HashMap::new();
+        let mut misses = self
+            .fill_from_local(encoded_pairs, &mut values, &mut stale_candidates, options)
+            .await?;
+        misses = self
+            .fill_from_remote_and_backfill_local(misses, &mut values)
+            .await?;
+
+        if misses.is_empty() || options.disable_load || self.loader.is_none() {
+            Self::fill_none_for_misses(&mut values, misses);
+            return Ok(values);
+        }
+
+        match self
+            .load_misses_with_batch_loader(&misses, &mut values)
+            .await
+        {
+            Ok(()) => Ok(values),
+            Err(err) => {
+                self.batch_stale_fallback_or_error(
+                    err,
+                    misses,
+                    stale_candidates,
+                    &mut values,
+                    options,
+                )?;
+                Ok(values)
+            }
+        }
+    }
+
     /// Writes one key to active cache layers.
     #[instrument(name = "cache.set", skip_all, fields(area = %self.config.area))]
     pub async fn set(&self, key: &K, value: Option<V>) -> CacheResult<()> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
         let encoded_key = self.encoded_key(key);
-        let result = self.write_by_mode(&encoded_key, value).await;
+        let result = async {
+            self.write_by_mode(&encoded_key, value).await?;
+            self.publish_invalidation_if_needed(vec![encoded_key])
+                .await?;
+            Ok(())
+        }
+        .await;
         self.log_operation("set", started, "done", result.as_ref().err());
         result
     }
@@ -409,9 +567,14 @@ where
     /// Writes multiple key/value entries to cache layers.
     #[instrument(name = "cache.mset", skip_all, fields(area = %self.config.area, size = entries.len()))]
     pub async fn mset(&self, entries: HashMap<K, Option<V>>) -> CacheResult<()> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
-        let result = self.batch_write_by_mode(entries).await;
+        let result = async {
+            let encoded_keys = self.batch_write_by_mode(entries).await?;
+            self.publish_invalidation_if_needed(encoded_keys).await?;
+            Ok(())
+        }
+        .await;
 
         self.log_operation("mset", started, "done", result.as_ref().err());
         result
@@ -420,13 +583,16 @@ where
     /// Deletes one key from all active cache layers.
     #[instrument(name = "cache.del", skip_all, fields(area = %self.config.area))]
     pub async fn del(&self, key: &K) -> CacheResult<()> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
         let encoded_key = self.encoded_key(key);
 
         let result = async {
-            self.delete_remote_if_needed(&encoded_key).await?;
-            self.delete_local_if_needed(&encoded_key).await?;
+            // Always clear L1 even if L2 fails so this node does not keep serving stale data.
+            let remote_res = self.delete_remote_if_needed(&encoded_key).await;
+            let local_res = self.delete_local_if_needed(&encoded_key).await;
+            remote_res?;
+            local_res?;
             self.publish_invalidation_if_needed(vec![encoded_key])
                 .await?;
             Ok(())
@@ -440,7 +606,7 @@ where
     /// Deletes multiple keys from all active cache layers.
     #[instrument(name = "cache.mdel", skip_all, fields(area = %self.config.area, size = keys.len()))]
     pub async fn mdel(&self, keys: &[K]) -> CacheResult<()> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
 
         let encoded = keys
@@ -453,8 +619,10 @@ where
                 return Ok(());
             }
 
-            self.batch_delete_remote_if_needed(&encoded).await?;
-            self.batch_delete_local_if_needed(&encoded).await?;
+            let remote_res = self.batch_delete_remote_if_needed(&encoded).await;
+            let local_res = self.batch_delete_local_if_needed(&encoded).await;
+            remote_res?;
+            local_res?;
             self.publish_invalidation_if_needed(encoded).await?;
             Ok(())
         }
@@ -467,7 +635,7 @@ where
     /// Preloads keys through normal read path in configurable chunks.
     #[instrument(name = "cache.warmup", skip_all, fields(area = %self.config.area, size = keys.len()))]
     pub async fn warmup(&self, keys: &[K]) -> CacheResult<usize> {
-        self.ensure_invalidation_listener();
+        self.start_invalidation_listener();
         let started = Instant::now();
 
         let result = async {
@@ -506,7 +674,20 @@ where
         format!("{}:{}", self.config.area, (self.key_converter)(key))
     }
 
+    /// Deduplicates keys preserving first-seen order and pre-encodes them.
+    fn dedup_encoded_pairs(&self, keys: &[K]) -> Vec<(K, String)> {
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut pairs = Vec::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key.clone()) {
+                pairs.push((key.clone(), self.encoded_key(key)));
+            }
+        }
+        pairs
+    }
+
     /// Emits standardized operation log for governance and troubleshooting.
+    #[allow(clippy::cognitive_complexity)] // tracing macros expand into extra branches.
     fn log_operation(
         &self,
         op: &'static str,
@@ -514,8 +695,8 @@ where
         result: &'static str,
         error: Option<&CacheError>,
     ) {
-        let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let error_kind = error.map(CacheError::kind).unwrap_or("none");
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let error_kind = error.map_or("none", CacheError::kind);
 
         if let Some(error) = error {
             tracing::warn!(
@@ -529,7 +710,7 @@ where
                 "cache operation completed",
             );
         } else {
-            tracing::info!(
+            tracing::debug!(
                 target: "accelerator::ops",
                 area = %self.config.area,
                 op,
@@ -566,7 +747,7 @@ where
     }
 
     /// Lazily starts the invalidation listener exactly once.
-    fn ensure_invalidation_listener(&self) {
+    fn start_invalidation_listener(&self) {
         if !self.should_start_invalidation_listener() {
             return;
         }
@@ -575,10 +756,10 @@ where
             return;
         }
 
-        let Some(local) = self.local.as_ref().cloned() else {
+        let Some(local) = self.local.clone() else {
             return;
         };
-        let Some(remote) = self.remote.as_ref().cloned() else {
+        let Some(remote) = self.remote.clone() else {
             return;
         };
 
@@ -592,19 +773,21 @@ where
 
         let channel = self.invalidation_channel();
         let metrics = self.metrics.clone();
+        let instance_id = self.instance_id;
 
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => runtime.spawn(async move {
-                Self::run_invalidation_listener(local, remote, channel, metrics).await;
-            }),
-            Err(_) => {
-                self.invalidation_listener_started
-                    .store(false, Ordering::Release);
-                return;
-            }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.invalidation_listener_started
+                .store(false, Ordering::Release);
+            return;
         };
+        let handle = runtime.spawn(async move {
+            Self::run_invalidation_listener(local, remote, channel, metrics, instance_id).await;
+        });
 
-        let mut slot = self.invalidation_listener_task.lock().unwrap();
+        let mut slot = self
+            .invalidation_listener_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(handle);
     }
 
@@ -614,40 +797,50 @@ where
         remote: RB,
         channel: String,
         metrics: Arc<CacheMetrics>,
+        instance_id: u64,
     ) {
         // Keep retrying so temporary redis failures can self-heal.
         let mut retry_tick = time::interval(Duration::from_secs(1));
         retry_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            let mut subscriber = match remote.subscribe(&channel).await {
-                Ok(subscriber) => subscriber,
-                Err(_) => {
-                    metrics.inc_invalidation_receive_failure();
-                    retry_tick.tick().await;
-                    continue;
-                }
+            let Ok(mut subscriber) = remote.subscribe(&channel).await else {
+                metrics.inc_invalidation_receive_failure();
+                retry_tick.tick().await;
+                continue;
             };
 
-            while let Some(payload_result) = subscriber.next_message().await {
-                let Some(event) =
-                    Self::decode_invalidation_message(payload_result, metrics.as_ref())
-                else {
-                    continue;
-                };
+            Self::drain_invalidation_messages(
+                &local,
+                &mut subscriber,
+                metrics.as_ref(),
+                instance_id,
+            )
+            .await;
+            retry_tick.tick().await;
+        }
+    }
 
-                if event.keys.is_empty() {
-                    continue;
-                }
+    async fn drain_invalidation_messages(
+        local: &LB,
+        subscriber: &mut RB::Subscriber,
+        metrics: &CacheMetrics,
+        instance_id: u64,
+    ) {
+        while let Some(payload_result) = subscriber.next_message().await {
+            let Some(event) = Self::decode_invalidation_message(payload_result, metrics) else {
+                continue;
+            };
 
-                if local.mdel(&event.keys).await.is_err() {
-                    metrics.inc_invalidation_receive_failure();
-                    continue;
-                }
-                metrics.inc_invalidation_receive();
+            if event.origin == Some(instance_id) || event.keys.is_empty() {
+                continue;
             }
 
-            retry_tick.tick().await;
+            if local.mdel(&event.keys).await.is_err() {
+                metrics.inc_invalidation_receive_failure();
+                continue;
+            }
+            metrics.inc_invalidation_receive();
         }
     }
 
@@ -668,7 +861,7 @@ where
         Some(event)
     }
 
-    /// Publishes delete invalidation events when configured.
+    /// Publishes invalidation events when configured.
     async fn publish_invalidation_if_needed(&self, keys: Vec<String>) -> CacheResult<()> {
         // Skip publish when feature off or no keys to broadcast.
         if !self.config.broadcast_invalidation || keys.is_empty() {
@@ -686,6 +879,7 @@ where
         let payload = serde_json::to_string(&InvalidationMessage {
             area: self.config.area.clone(),
             keys,
+            origin: Some(self.instance_id),
         })
         .map_err(|err| CacheError::Backend(format!("serialize invalidation failed: {err}")))?;
 
@@ -699,76 +893,22 @@ where
         Ok(())
     }
 
-    /// Reads local entry without TTL filtering, used for stale fallback candidate.
-    async fn read_local_stale_value(&self, encoded_key: &str) -> CacheResult<Option<Option<V>>> {
-        if !self.mode_uses_local() {
-            return Ok(None);
-        }
-        let Some(local) = self.local.as_ref() else {
-            return Ok(None);
-        };
-        let Some(entry) = local.peek(encoded_key).await? else {
-            return Ok(None);
-        };
-        Ok(Some(Self::entry_to_value(entry)))
-    }
-
-    /// Returns stale value on eligible errors, otherwise propagates original error.
-    fn stale_fallback_or_error(
+    /// Performs a single local lookup, retaining expired entries when stale fallback is allowed.
+    async fn probe_local(
         &self,
-        err: CacheError,
-        stale_candidate: Option<Option<V>>,
-        options: &ReadOptions,
-    ) -> CacheResult<Option<V>> {
-        if !(self.config.stale_on_error && options.allow_stale) {
-            return Err(err);
-        }
-
-        let Some(value) = stale_candidate else {
-            return Err(err);
-        };
-
-        self.metrics.inc_stale_fallback();
-        Ok(value)
-    }
-
-    /// Triggers refresh-ahead when local value is close to expiration.
-    async fn refresh_ahead_if_needed(
-        &self,
-        key: &K,
         encoded_key: &str,
-        expire_at: Instant,
-        options: &ReadOptions,
-    ) {
-        if !self.config.refresh_ahead || options.disable_load || self.loader.is_none() {
-            return;
-        }
-
-        let remain = expire_at.saturating_duration_since(Instant::now());
-        if remain > self.config.refresh_ahead_window {
-            return;
-        }
-
-        self.metrics.inc_refresh_attempt();
-        match self.load_on_miss(key, encoded_key).await {
-            Ok(_) => {
-                self.metrics.inc_refresh_success();
-            }
-            Err(_) => {
-                self.metrics.inc_refresh_failure();
-            }
-        }
-    }
-
-    /// Reads one value from local backend and records hit/miss metrics.
-    async fn read_local_value(&self, encoded_key: &str) -> CacheResult<Option<StoredEntry<V>>> {
+        options: ReadOptions,
+    ) -> CacheResult<(Option<StoredEntry<V>>, StaleCandidate<V>)> {
         if !self.mode_uses_local() {
-            return Ok(None);
+            return Ok((None, StaleCandidate::Missing));
         }
-
         let Some(local) = self.local.as_ref() else {
-            return Ok(None);
+            return Ok((None, StaleCandidate::Missing));
         };
+
+        if self.config.stale_on_error && options.allow_stale {
+            return self.probe_local_preserving_stale(local, encoded_key).await;
+        }
 
         let entry = local.get(encoded_key).await?;
         if entry.is_some() {
@@ -776,7 +916,97 @@ where
         } else {
             self.metrics.inc_local_miss();
         }
-        Ok(entry)
+        Ok((entry, StaleCandidate::Missing))
+    }
+
+    async fn probe_local_preserving_stale(
+        &self,
+        local: &LB,
+        encoded_key: &str,
+    ) -> CacheResult<(Option<StoredEntry<V>>, StaleCandidate<V>)> {
+        let Some(entry) = local.peek(encoded_key).await? else {
+            self.metrics.inc_local_miss();
+            return Ok((None, StaleCandidate::Missing));
+        };
+
+        if entry.is_expired() {
+            self.metrics.inc_local_miss();
+            return Ok((None, StaleCandidate::Present(Self::entry_to_value(entry))));
+        }
+
+        self.metrics.inc_local_hit();
+        Ok((Some(entry), StaleCandidate::Missing))
+    }
+
+    /// Returns stale value on eligible errors, otherwise propagates original error.
+    fn stale_fallback_or_error(
+        &self,
+        err: CacheError,
+        stale_candidate: StaleCandidate<V>,
+        options: ReadOptions,
+    ) -> CacheResult<Option<V>> {
+        if !(self.config.stale_on_error && options.allow_stale) {
+            return Err(err);
+        }
+
+        let StaleCandidate::Present(value) = stale_candidate else {
+            return Err(err);
+        };
+
+        self.metrics.inc_stale_fallback();
+        Ok(value)
+    }
+
+    /// Triggers non-blocking background refresh-ahead when local value is close to expiration.
+    fn refresh_ahead_if_needed(
+        &self,
+        key: &K,
+        encoded_key: &str,
+        expire_at: Instant,
+        options: ReadOptions,
+    ) {
+        if !self.config.refresh_ahead || options.disable_load {
+            return;
+        }
+        let Some(loader) = self.loader.clone() else {
+            return;
+        };
+
+        let remain = expire_at.saturating_duration_since(Instant::now());
+        if remain > self.config.refresh_ahead_window {
+            return;
+        }
+
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        let config = self.config.clone();
+        let local = self.local.clone();
+        let remote = self.remote.clone();
+        let singleflight = self.singleflight.clone();
+        let metrics = self.metrics.clone();
+        let key = key.clone();
+        let encoded_key = encoded_key.to_string();
+
+        runtime.spawn(async move {
+            metrics.inc_refresh_attempt();
+            let ctx = DetachedLoadContext {
+                config: &config,
+                local: local.as_ref(),
+                remote: remote.as_ref(),
+                loader: loader.as_ref(),
+                singleflight: &singleflight,
+                metrics: &metrics,
+            };
+            let result = Self::load_on_miss_with(ctx, &key, &encoded_key).await;
+
+            if result.is_ok() {
+                metrics.inc_refresh_success();
+            } else {
+                metrics.inc_refresh_failure();
+            }
+        });
     }
 
     /// Reads one value from remote and backfills local layer when enabled.
@@ -873,6 +1103,8 @@ where
         &self,
         encoded_pairs: Vec<(K, String)>,
         values: &mut HashMap<K, Option<V>>,
+        stale_candidates: &mut HashMap<K, Option<V>>,
+        options: ReadOptions,
     ) -> CacheResult<Vec<(K, String)>> {
         if !self.mode_uses_local() {
             return Ok(encoded_pairs);
@@ -881,15 +1113,22 @@ where
         let Some(local) = self.local.as_ref() else {
             return Ok(encoded_pairs);
         };
+
+        if self.config.stale_on_error && options.allow_stale {
+            return self
+                .fill_from_local_preserving_stale(local, encoded_pairs, values, stale_candidates)
+                .await;
+        }
+
         let keys = encoded_pairs
             .iter()
             .map(|(_, encoded)| encoded.clone())
             .collect::<Vec<_>>();
-        let local_values = local.mget(&keys).await?;
+        let mut local_values = local.mget(&keys).await?;
 
         let mut misses = Vec::new();
         for (key, encoded_key) in encoded_pairs {
-            let Some(entry) = local_values.get(&encoded_key).cloned().flatten() else {
+            let Some(entry) = local_values.remove(&encoded_key).flatten() else {
                 self.metrics.inc_local_miss();
                 misses.push((key, encoded_key));
                 continue;
@@ -898,6 +1137,35 @@ where
             self.metrics.inc_local_hit();
             let value = Self::entry_to_value(entry);
             values.insert(key, value);
+        }
+
+        Ok(misses)
+    }
+
+    async fn fill_from_local_preserving_stale(
+        &self,
+        local: &LB,
+        encoded_pairs: Vec<(K, String)>,
+        values: &mut HashMap<K, Option<V>>,
+        stale_candidates: &mut HashMap<K, Option<V>>,
+    ) -> CacheResult<Vec<(K, String)>> {
+        let mut misses = Vec::new();
+        for (key, encoded_key) in encoded_pairs {
+            let Some(entry) = local.peek(&encoded_key).await? else {
+                self.metrics.inc_local_miss();
+                misses.push((key, encoded_key));
+                continue;
+            };
+
+            if entry.is_expired() {
+                self.metrics.inc_local_miss();
+                stale_candidates.insert(key.clone(), Self::entry_to_value(entry));
+                misses.push((key, encoded_key));
+                continue;
+            }
+
+            self.metrics.inc_local_hit();
+            values.insert(key, Self::entry_to_value(entry));
         }
 
         Ok(misses)
@@ -920,14 +1188,14 @@ where
             .iter()
             .map(|(_, encoded)| encoded.clone())
             .collect::<Vec<_>>();
-        let remote_values = remote.mget(&keys).await?;
+        let mut remote_values = remote.mget(&keys).await?;
 
         let can_backfill_local = self.mode_uses_local() && self.local.is_some();
         let mut backfill_entries = HashMap::new();
         let mut remained = Vec::new();
 
         for (key, encoded_key) in misses {
-            let Some(entry) = remote_values.get(&encoded_key).cloned().flatten() else {
+            let Some(entry) = remote_values.remove(&encoded_key).flatten() else {
                 self.metrics.inc_remote_miss();
                 remained.push((key, encoded_key));
                 continue;
@@ -969,26 +1237,74 @@ where
         }
     }
 
-    /// Loads missed keys through `MLoader::mload` and writes back by cache mode.
+    /// Falls back to stale local values when all missed keys have retained stale candidates.
+    fn batch_stale_fallback_or_error(
+        &self,
+        err: CacheError,
+        misses: Vec<(K, String)>,
+        mut stale_candidates: HashMap<K, Option<V>>,
+        values: &mut HashMap<K, Option<V>>,
+        options: ReadOptions,
+    ) -> CacheResult<()> {
+        if !(self.config.stale_on_error && options.allow_stale) {
+            return Err(err);
+        }
+
+        if !misses
+            .iter()
+            .all(|(key, _)| stale_candidates.contains_key(key))
+        {
+            return Err(err);
+        }
+
+        for (key, _) in misses {
+            if let Some(stale) = stale_candidates.remove(&key) {
+                self.metrics.inc_stale_fallback();
+                values.insert(key, stale);
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads missed keys through `MLoader::mload` and writes back via batch pipeline APIs.
     ///
     /// `mget` intentionally always uses this batched path to avoid per-key loader loops.
     async fn load_misses_with_batch_loader(
         &self,
-        misses: Vec<(K, String)>,
+        misses: &[(K, String)],
         values: &mut HashMap<K, Option<V>>,
     ) -> CacheResult<()> {
         let loader = self.configured_loader()?;
-        let (request_keys, encoded_keys): (Vec<K>, Vec<String>) = misses.into_iter().unzip();
-        let loaded_map = self
-            .call_loader_with_timeout(loader.mload(&request_keys))
-            .await?;
+        let request_keys = misses
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
 
-        for (key, encoded_key) in request_keys.into_iter().zip(encoded_keys) {
-            let loaded = loaded_map.get(&key).cloned().unwrap_or(None);
-            self.write_by_mode(&encoded_key, loaded.clone()).await?;
-            values.insert(key, loaded);
+        self.metrics.inc_load_total();
+        let mut loaded_map = match self
+            .call_loader_with_timeout(loader.mload(&request_keys))
+            .await
+        {
+            Ok(map) => map,
+            Err(err @ CacheError::Timeout(_)) => {
+                self.metrics.inc_load_timeout();
+                return Err(err);
+            }
+            Err(err) => {
+                self.metrics.inc_load_error();
+                return Err(err);
+            }
+        };
+        self.metrics.inc_load_success();
+
+        let mut writes = Vec::with_capacity(misses.len());
+        for (key, encoded_key) in misses {
+            let value = loaded_map.remove(key).unwrap_or(None);
+            values.insert(key.clone(), value.clone());
+            writes.push((encoded_key.clone(), value));
         }
 
+        let _ = self.batch_write_encoded(writes).await?;
         Ok(())
     }
 
@@ -1006,48 +1322,69 @@ where
     /// Loads value on miss, optionally through singleflight deduplication.
     #[instrument(name = "cache.load", skip_all, fields(area = %self.config.area))]
     async fn load_on_miss(&self, key: &K, encoded_key: &str) -> CacheResult<Option<V>> {
-        if self.loader.is_none() {
-            return Err(CacheError::InvalidConfig(
-                "loader is not configured".to_string(),
-            ));
+        let loader = self.configured_loader()?;
+        let ctx = DetachedLoadContext {
+            config: &self.config,
+            local: self.local.as_ref(),
+            remote: self.remote.as_ref(),
+            loader,
+            singleflight: &self.singleflight,
+            metrics: &self.metrics,
+        };
+        Self::load_on_miss_with(ctx, key, encoded_key).await
+    }
+
+    async fn load_on_miss_with(
+        ctx: DetachedLoadContext<'_, V, LD, LB, RB>,
+        key: &K,
+        encoded_key: &str,
+    ) -> CacheResult<Option<V>> {
+        if !ctx.config.penetration_protect {
+            return Self::load_and_write_with(ctx, key, encoded_key).await;
         }
 
-        if !self.config.penetration_protect {
-            return self.load_and_write(key, encoded_key).await;
-        }
-
-        self.singleflight
+        ctx.singleflight
             .work(encoded_key.to_string(), || async {
-                self.load_and_write(key, encoded_key).await
+                Self::load_and_write_with(ctx, key, encoded_key).await
             })
             .await
     }
 
     /// Executes loader with timeout/metrics and writes result back to cache.
-    async fn load_and_write(&self, key: &K, encoded_key: &str) -> CacheResult<Option<V>> {
-        let loader = self.configured_loader()?;
+    async fn load_and_write_with(
+        ctx: DetachedLoadContext<'_, V, LD, LB, RB>,
+        key: &K,
+        encoded_key: &str,
+    ) -> CacheResult<Option<V>> {
+        ctx.metrics.inc_load_total();
+        let value =
+            match Self::call_with_timeout(ctx.config.loader_timeout, ctx.loader.load(key)).await {
+                Ok(value) => value,
+                Err(err @ CacheError::Timeout(_)) => {
+                    ctx.metrics.inc_load_timeout();
+                    return Err(err);
+                }
+                Err(err) => {
+                    ctx.metrics.inc_load_error();
+                    return Err(err);
+                }
+            };
 
-        self.metrics.inc_load_total();
-        let loaded = match self.call_loader_with_timeout(loader.load(key)).await {
-            Ok(value) => value,
-            Err(err @ CacheError::Timeout(_)) => {
-                self.metrics.inc_load_timeout();
-                return Err(err);
-            }
-            Err(err) => {
-                self.metrics.inc_load_error();
-                return Err(err);
-            }
-        };
-
-        self.metrics.inc_load_success();
-        self.write_by_mode(encoded_key, loaded.clone()).await?;
-        Ok(loaded)
+        ctx.metrics.inc_load_success();
+        Self::write_by_mode_with(
+            ctx.config,
+            ctx.local,
+            ctx.remote,
+            encoded_key,
+            value.clone(),
+        )
+        .await?;
+        Ok(value)
     }
 
     fn configured_loader(&self) -> CacheResult<&LD> {
         self.loader
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| CacheError::InvalidConfig("loader is not configured".to_string()))
     }
 
@@ -1055,7 +1392,14 @@ where
     where
         Fut: Future<Output = CacheResult<T>>,
     {
-        if let Some(timeout) = self.config.loader_timeout {
+        Self::call_with_timeout(self.config.loader_timeout, future).await
+    }
+
+    async fn call_with_timeout<T, Fut>(timeout: Option<Duration>, future: Fut) -> CacheResult<T>
+    where
+        Fut: Future<Output = CacheResult<T>>,
+    {
+        if let Some(timeout) = timeout {
             return time::timeout(timeout, future)
                 .await
                 .map_err(|_| CacheError::Timeout("loader"))?;
@@ -1066,89 +1410,63 @@ where
 
     /// Writes one key to cache backends according to configured mode.
     async fn write_by_mode(&self, encoded_key: &str, value: Option<V>) -> CacheResult<()> {
-        match self.config.mode {
-            CacheMode::Local => {
-                Self::write_local(&self.local, &self.config, encoded_key, value).await
-            }
-            CacheMode::Remote => {
-                Self::write_remote(&self.remote, &self.config, encoded_key, value).await
-            }
+        Self::write_by_mode_with(
+            &self.config,
+            self.local.as_ref(),
+            self.remote.as_ref(),
+            encoded_key,
+            value,
+        )
+        .await
+    }
+
+    async fn write_by_mode_with(
+        config: &CacheConfig,
+        local: Option<&LB>,
+        remote: Option<&RB>,
+        encoded_key: &str,
+        value: Option<V>,
+    ) -> CacheResult<()> {
+        match config.mode {
+            CacheMode::Local => Self::write_local(local, config, encoded_key, value).await,
+            CacheMode::Remote => Self::write_remote(remote, config, encoded_key, value).await,
             CacheMode::Both => {
-                Self::write_remote(&self.remote, &self.config, encoded_key, value.clone()).await?;
-                Self::write_local(&self.local, &self.config, encoded_key, value).await
+                Self::write_remote(remote, config, encoded_key, value.clone()).await?;
+                Self::write_local(local, config, encoded_key, value).await
             }
         }
     }
 
-    /// Writes multiple keys to cache backends through batch APIs when possible.
-    async fn batch_write_by_mode(&self, entries: HashMap<K, Option<V>>) -> CacheResult<()> {
+    /// Writes multiple keys to cache backends through batch APIs and returns encoded keys.
+    async fn batch_write_by_mode(
+        &self,
+        entries: HashMap<K, Option<V>>,
+    ) -> CacheResult<Vec<String>> {
+        let encoded_entries = entries
+            .into_iter()
+            .map(|(key, value)| (self.encoded_key(&key), value))
+            .collect::<Vec<_>>();
+        self.batch_write_encoded(encoded_entries).await
+    }
+
+    async fn batch_write_encoded(
+        &self,
+        entries: Vec<(String, Option<V>)>,
+    ) -> CacheResult<Vec<String>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let use_local = self.mode_uses_local() && self.local.is_some();
         let use_remote = self.mode_uses_remote() && self.remote.is_some();
-        let mut local_entries = HashMap::with_capacity(entries.len());
-        let mut remote_entries = HashMap::with_capacity(entries.len());
-        let mut delete_keys = Vec::new();
+        let encoded_keys = entries
+            .iter()
+            .map(|(encoded_key, _)| encoded_key.clone())
+            .collect::<Vec<_>>();
+        let (local_entries, remote_entries, delete_keys) =
+            self.partition_batch_entries(entries, use_local, use_remote);
 
-        for (key, value) in entries {
-            let encoded_key = self.encoded_key(&key);
-            if value.is_none() && !self.config.cache_null_value {
-                delete_keys.push(encoded_key);
-                continue;
-            }
-
-            match (use_local, use_remote) {
-                (true, true) => {
-                    let local_entry = Self::to_entry(
-                        &encoded_key,
-                        value.clone(),
-                        self.config.local_ttl,
-                        self.config.null_ttl,
-                        self.config.ttl_jitter_ratio,
-                    );
-                    local_entries.insert(encoded_key.clone(), local_entry);
-
-                    let remote_entry = Self::to_entry(
-                        &encoded_key,
-                        value,
-                        self.config.remote_ttl,
-                        self.config.null_ttl,
-                        self.config.ttl_jitter_ratio,
-                    );
-                    remote_entries.insert(encoded_key, remote_entry);
-                }
-                (true, false) => {
-                    let local_entry = Self::to_entry(
-                        &encoded_key,
-                        value,
-                        self.config.local_ttl,
-                        self.config.null_ttl,
-                        self.config.ttl_jitter_ratio,
-                    );
-                    local_entries.insert(encoded_key, local_entry);
-                }
-                (false, true) => {
-                    let remote_entry = Self::to_entry(
-                        &encoded_key,
-                        value,
-                        self.config.remote_ttl,
-                        self.config.null_ttl,
-                        self.config.ttl_jitter_ratio,
-                    );
-                    remote_entries.insert(encoded_key, remote_entry);
-                }
-                (false, false) => {}
-            }
-        }
-
-        let remote = if use_remote {
-            self.remote.as_ref()
-        } else {
-            None
-        };
-        if let Some(remote) = remote {
+        if use_remote && let Some(remote) = self.remote.as_ref() {
             if !remote_entries.is_empty() {
                 remote.mset(remote_entries).await?;
             }
@@ -1157,8 +1475,7 @@ where
             }
         }
 
-        let local = if use_local { self.local.as_ref() } else { None };
-        if let Some(local) = local {
+        if use_local && let Some(local) = self.local.as_ref() {
             if !local_entries.is_empty() {
                 local.mset(local_entries).await?;
             }
@@ -1167,17 +1484,56 @@ where
             }
         }
 
-        Ok(())
+        Ok(encoded_keys)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn partition_batch_entries(
+        &self,
+        entries: Vec<(String, Option<V>)>,
+        use_local: bool,
+        use_remote: bool,
+    ) -> (
+        HashMap<String, StoredEntry<V>>,
+        HashMap<String, StoredEntry<V>>,
+        Vec<String>,
+    ) {
+        let mut local_entries = HashMap::with_capacity(entries.len());
+        let mut remote_entries = HashMap::with_capacity(entries.len());
+        let mut delete_keys = Vec::new();
+
+        for (encoded_key, value) in entries {
+            if value.is_none() && !self.config.cache_null_value {
+                delete_keys.push(encoded_key);
+                continue;
+            }
+
+            if use_local && use_remote {
+                let local_entry =
+                    self.new_entry(&encoded_key, value.clone(), self.config.local_ttl);
+                let remote_entry = self.new_entry(&encoded_key, value, self.config.remote_ttl);
+                local_entries.insert(encoded_key.clone(), local_entry);
+                remote_entries.insert(encoded_key, remote_entry);
+            } else if use_local {
+                let entry = self.new_entry(&encoded_key, value, self.config.local_ttl);
+                local_entries.insert(encoded_key, entry);
+            } else if use_remote {
+                let entry = self.new_entry(&encoded_key, value, self.config.remote_ttl);
+                remote_entries.insert(encoded_key, entry);
+            }
+        }
+
+        (local_entries, remote_entries, delete_keys)
     }
 
     /// Writes one key into local backend with ttl/null policy.
     async fn write_local(
-        local: &Option<LB>,
+        local: Option<&LB>,
         config: &CacheConfig,
         encoded_key: &str,
         value: Option<V>,
     ) -> CacheResult<()> {
-        let Some(local) = local.as_ref() else {
+        let Some(local) = local else {
             return Ok(());
         };
 
@@ -1197,12 +1553,12 @@ where
 
     /// Writes one key into remote backend with ttl/null policy.
     async fn write_remote(
-        remote: &Option<RB>,
+        remote: Option<&RB>,
         config: &CacheConfig,
         encoded_key: &str,
         value: Option<V>,
     ) -> CacheResult<()> {
-        let Some(remote) = remote.as_ref() else {
+        let Some(remote) = remote else {
             return Ok(());
         };
 
@@ -1254,21 +1610,23 @@ where
             return base_ttl;
         }
 
-        let base_ms = base_ttl.as_millis().max(1);
-        let max_jitter = ((base_ms as f64) * ratio).round() as u128;
+        let base_ms = u64::try_from(base_ttl.as_millis().max(1)).unwrap_or(u64::MAX);
+        let max_jitter = compute_max_jitter_ms(base_ms, ratio);
         if max_jitter == 0 {
             return base_ttl;
         }
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         encoded_key.hash(&mut hasher);
-        let range = max_jitter.saturating_mul(2).saturating_add(1);
-        let slot = (hasher.finish() as u128) % range;
-        let jitter = slot as i128 - max_jitter as i128;
+        let range = u128::from(max_jitter).saturating_mul(2).saturating_add(1);
+        let slot = u128::from(hasher.finish()) % range;
 
-        let jittered_ms = (base_ms as i128 + jitter).max(1) as u128;
-        let capped_ms = jittered_ms.min(u64::MAX as u128);
-        Duration::from_millis(capped_ms as u64)
+        let jittered_ms = u128::from(base_ms)
+            .saturating_add(slot)
+            .saturating_sub(u128::from(max_jitter))
+            .max(1);
+        let capped_ms = u64::try_from(jittered_ms).unwrap_or(u64::MAX);
+        Duration::from_millis(capped_ms)
     }
 
     /// Converts optional value into a stored entry with proper ttl.
@@ -1306,15 +1664,42 @@ where
 {
     /// Aborts background invalidation task when cache instance is dropped.
     fn drop(&mut self) {
-        if let Some(task) = self.invalidation_listener_task.get_mut().unwrap().take() {
+        if let Ok(slot) = self.invalidation_listener_task.get_mut()
+            && let Some(task) = slot.take()
+        {
             task.abort();
         }
     }
 }
 
+struct DetachedLoadContext<'a, V, LD, LB, RB> {
+    config: &'a CacheConfig,
+    local: Option<&'a LB>,
+    remote: Option<&'a RB>,
+    loader: &'a LD,
+    singleflight: &'a SingleFlight<String, CacheResult<Option<V>>>,
+    metrics: &'a CacheMetrics,
+}
+
+enum StaleCandidate<V> {
+    Missing,
+    Present(Option<V>),
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn compute_max_jitter_ms(base_ms: u64, ratio: f64) -> u64 {
+    // ratio is validated in (0.0, 1.0], so product is non-negative and <= base_ms.
+    ((base_ms as f64) * ratio).round() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -1341,6 +1726,36 @@ mod tests {
             .null_ttl(Duration::from_secs(10))
     }
 
+    async fn counting_load_value(
+        loads: Arc<AtomicUsize>,
+        value: Option<String>,
+        delay: Option<Duration>,
+    ) -> crate::error::CacheResult<Option<String>> {
+        loads.fetch_add(1, Ordering::SeqCst);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(value)
+    }
+
+    fn counting_refresh_value(
+        loads: &AtomicUsize,
+        key: u64,
+    ) -> std::future::Ready<crate::error::CacheResult<Option<String>>> {
+        let call = loads.fetch_add(1, Ordering::SeqCst) + 1;
+        std::future::ready(Ok(Some(format!("refreshed-{key}-{call}"))))
+    }
+
+    async fn read_key<LD>(
+        cache: Arc<crate::cache::LevelCache<u64, String, LD>>,
+        key: u64,
+    ) -> crate::error::CacheResult<Option<String>>
+    where
+        LD: MLoader<u64, String> + Send + Sync + 'static,
+    {
+        cache.get(&key, &ReadOptions::default()).await
+    }
+
     #[derive(Clone, Default)]
     struct CountingBatchLoader {
         load_calls: Arc<AtomicUsize>,
@@ -1358,23 +1773,27 @@ mod tests {
     }
 
     impl Loader<u64, String> for CountingBatchLoader {
-        async fn load(&self, key: &u64) -> crate::error::CacheResult<Option<String>> {
+        fn load(
+            &self,
+            key: &u64,
+        ) -> impl Future<Output = crate::error::CacheResult<Option<String>>> + Send {
             self.load_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(format!("single-{key}")))
+            std::future::ready(Ok(Some(format!("single-{key}"))))
         }
     }
 
     impl MLoader<u64, String> for CountingBatchLoader {
-        async fn mload(
+        fn mload(
             &self,
             keys: &[u64],
-        ) -> crate::error::CacheResult<HashMap<u64, Option<String>>> {
+        ) -> impl Future<Output = crate::error::CacheResult<HashMap<u64, Option<String>>>> + Send
+        {
             self.mload_calls.fetch_add(1, Ordering::SeqCst);
             let mut values = HashMap::with_capacity(keys.len());
             for key in keys {
                 values.insert(*key, Some(format!("batch-{key}")));
             }
-            Ok(values)
+            std::future::ready(Ok(values))
         }
     }
 
@@ -1383,14 +1802,14 @@ mod tests {
         let cache = test_cache_builder().build().unwrap();
         cache.set(&1, Some("alpha".to_string())).await.unwrap();
 
-        let value = cache.get(&1, &Default::default()).await.unwrap();
+        let value = cache.get(&1, &ReadOptions::default()).await.unwrap();
         assert_eq!(value, Some("alpha".to_string()));
     }
 
     #[tokio::test]
     async fn miss_without_loader_returns_none() {
         let cache = test_cache_builder().build().unwrap();
-        let value = cache.get(&999, &Default::default()).await.unwrap();
+        let value = cache.get(&999, &ReadOptions::default()).await.unwrap();
         assert_eq!(value, None);
     }
 
@@ -1398,20 +1817,15 @@ mod tests {
     async fn loader_runs_and_persists_data() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
             .loader_fn(move |key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(format!("user-{key}")))
-                }
+                counting_load_value(loads_for_loader.clone(), Some(format!("user-{key}")), None)
             })
             .build()
             .unwrap();
 
-        let first = cache.get(&7, &Default::default()).await.unwrap();
-        let second = cache.get(&7, &Default::default()).await.unwrap();
+        let first = cache.get(&7, &ReadOptions::default()).await.unwrap();
+        let second = cache.get(&7, &ReadOptions::default()).await.unwrap();
 
         assert_eq!(first, Some("user-7".to_string()));
         assert_eq!(second, Some("user-7".to_string()));
@@ -1422,20 +1836,13 @@ mod tests {
     async fn null_cache_prevents_repeated_loads() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
-            .loader_fn(move |_key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                }
-            })
+            .loader_fn(move |_key: u64| counting_load_value(loads_for_loader.clone(), None, None))
             .build()
             .unwrap();
 
-        let a = cache.get(&8, &Default::default()).await.unwrap();
-        let b = cache.get(&8, &Default::default()).await.unwrap();
+        let a = cache.get(&8, &ReadOptions::default()).await.unwrap();
+        let b = cache.get(&8, &ReadOptions::default()).await.unwrap();
 
         assert_eq!(a, None);
         assert_eq!(b, None);
@@ -1446,14 +1853,13 @@ mod tests {
     async fn disable_load_option_skips_loader() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
             .loader_fn(move |_key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some("will-not-run".to_string()))
-                }
+                counting_load_value(
+                    loads_for_loader.clone(),
+                    Some("will-not-run".to_string()),
+                    None,
+                )
             })
             .build()
             .unwrap();
@@ -1477,27 +1883,24 @@ mod tests {
     async fn singleflight_deduplicates_concurrent_misses() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = Arc::new(
             test_cache_builder()
                 .loader_fn(move |key: u64| {
-                    let loads_for_loader = loads_for_loader.clone();
-                    async move {
-                        loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        Ok(Some(format!("key-{key}")))
-                    }
+                    counting_load_value(
+                        loads_for_loader.clone(),
+                        Some(format!("key-{key}")),
+                        Some(Duration::from_millis(25)),
+                    )
                 })
                 .build()
                 .unwrap(),
         );
 
-        let tasks = (0..32)
-            .map(|_| {
-                let cache = cache.clone();
-                tokio::spawn(async move { cache.get(&9, &Default::default()).await })
-            })
-            .collect::<Vec<_>>();
+        let mut tasks = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let cache = cache.clone();
+            tasks.push(tokio::spawn(read_key(cache, 9)));
+        }
 
         let all = join_all(tasks).await;
         for result in all {
@@ -1514,7 +1917,10 @@ mod tests {
         cache.set(&1, Some("one".to_string())).await.unwrap();
         cache.set(&2, Some("two".to_string())).await.unwrap();
 
-        let values = cache.mget(&[1, 2, 3], &Default::default()).await.unwrap();
+        let values = cache
+            .mget(&[1, 2, 3], &ReadOptions::default())
+            .await
+            .unwrap();
 
         assert_eq!(values.len(), 3);
         assert_eq!(values.get(&1).cloned().flatten(), Some("one".to_string()));
@@ -1559,10 +1965,10 @@ mod tests {
         cache.set(&2, Some("two".to_string())).await.unwrap();
 
         cache.del(&1).await.unwrap();
-        assert_eq!(cache.get(&1, &Default::default()).await.unwrap(), None);
+        assert_eq!(cache.get(&1, &ReadOptions::default()).await.unwrap(), None);
 
         cache.mdel(&[2]).await.unwrap();
-        assert_eq!(cache.get(&2, &Default::default()).await.unwrap(), None);
+        assert_eq!(cache.get(&2, &ReadOptions::default()).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1576,7 +1982,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let err = cache.get(&1, &Default::default()).await.unwrap_err();
+        let err = cache.get(&1, &ReadOptions::default()).await.unwrap_err();
         assert!(matches!(err, crate::error::CacheError::Timeout("loader")));
         let metrics = cache.metrics_snapshot();
         assert_eq!(metrics.load_total, 1);
@@ -1696,16 +2102,11 @@ mod tests {
     async fn warm_up_preloads_values_with_loader() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
             .warmup_enabled(true)
             .warmup_batch_size(2)
             .loader_fn(move |key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(format!("warm-{key}")))
-                }
+                counting_load_value(loads_for_loader.clone(), Some(format!("warm-{key}")), None)
             })
             .build()
             .unwrap();
@@ -1736,15 +2137,10 @@ mod tests {
     async fn warmup_is_noop_when_disabled() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
             .warmup_enabled(false)
             .loader_fn(move |key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    loads_for_loader.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(format!("warm-{key}")))
-                }
+                counting_load_value(loads_for_loader.clone(), Some(format!("warm-{key}")), None)
             })
             .build()
             .unwrap();
@@ -1783,26 +2179,32 @@ mod tests {
             .unwrap();
         assert_eq!(value, Some("stale-value".to_string()));
 
+        // Subsequent requests during the outage must still receive the retained stale entry.
+        let second = cache
+            .get(
+                &77,
+                &ReadOptions {
+                    allow_stale: true,
+                    disable_load: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second, Some("stale-value".to_string()));
+
         let metrics = cache.metrics_snapshot();
-        assert_eq!(metrics.stale_fallback, 1);
+        assert_eq!(metrics.stale_fallback, 2);
     }
 
     #[tokio::test]
     async fn refresh_ahead_updates_cached_value_before_expire() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_for_loader = loads.clone();
-
         let cache = test_cache_builder()
             .local_ttl(Duration::from_millis(120))
             .refresh_ahead(true)
             .refresh_ahead_window(Duration::from_millis(30))
-            .loader_fn(move |key: u64| {
-                let loads_for_loader = loads_for_loader.clone();
-                async move {
-                    let call = loads_for_loader.fetch_add(1, Ordering::SeqCst) + 1;
-                    Ok(Some(format!("refreshed-{key}-{call}")))
-                }
-            })
+            .loader_fn(move |key: u64| counting_refresh_value(&loads_for_loader, key))
             .build()
             .unwrap();
 
@@ -1812,6 +2214,9 @@ mod tests {
         let first = cache.get(&9, &ReadOptions::default()).await.unwrap();
         assert_eq!(first, Some("seed".to_string()));
 
+        // Refresh-ahead runs asynchronously; allow the background task to complete.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
         let second = cache.get(&9, &ReadOptions::default()).await.unwrap();
         assert_eq!(second, Some("refreshed-9-1".to_string()));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
@@ -1820,5 +2225,69 @@ mod tests {
         assert_eq!(metrics.refresh_attempts, 1);
         assert_eq!(metrics.refresh_success, 1);
         assert_eq!(metrics.refresh_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn mget_deduplicates_keys_and_tracks_batch_load_metrics() {
+        let loader = CountingBatchLoader::default();
+        let cache = test_cache_builder().loader(loader.clone()).build().unwrap();
+
+        let values = cache
+            .mget(&[10, 10, 20, 10], &ReadOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values.get(&10).cloned().flatten(),
+            Some("batch-10".to_string())
+        );
+        assert_eq!(
+            values.get(&20).cloned().flatten(),
+            Some("batch-20".to_string())
+        );
+        assert_eq!(loader.mload_calls(), 1);
+
+        let metrics = cache.metrics_snapshot();
+        assert_eq!(metrics.local_miss, 2);
+        assert_eq!(metrics.load_total, 1);
+        assert_eq!(metrics.load_success, 1);
+    }
+
+    #[tokio::test]
+    async fn mget_falls_back_to_stale_on_loader_error() {
+        let cache = test_cache_builder()
+            .local_ttl(Duration::from_millis(30))
+            .stale_on_error(true)
+            .loader_fn(|_key: u64| async move {
+                Err(crate::error::CacheError::Loader("db down".to_string()))
+            })
+            .build()
+            .unwrap();
+
+        cache.set(&1, Some("stale-1".to_string())).await.unwrap();
+        cache.set(&2, Some("stale-2".to_string())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let values = cache
+            .mget(
+                &[1, 2],
+                &ReadOptions {
+                    allow_stale: true,
+                    disable_load: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            values.get(&1).cloned().flatten(),
+            Some("stale-1".to_string())
+        );
+        assert_eq!(
+            values.get(&2).cloned().flatten(),
+            Some("stale-2".to_string())
+        );
+        assert_eq!(cache.metrics_snapshot().stale_fallback, 2);
     }
 }

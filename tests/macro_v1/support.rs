@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,7 +10,7 @@ use accelerator::cache::ReadOptions;
 use accelerator::config::CacheMode;
 use accelerator::local;
 use accelerator::macros::{cache_evict, cache_put, cacheable};
-use accelerator::{CacheError, CacheResult, LevelCache};
+use accelerator::{CacheError, CacheLookup, CacheResult, LevelCache};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct User {
@@ -100,30 +101,48 @@ where
             .unwrap_or(None)
     }
 
-    pub(crate) async fn get(&self, key: &u64, _opts: &ReadOptions) -> CacheResult<Option<V>> {
+    pub(crate) fn lookup(
+        &self,
+        key: &u64,
+        _opts: &ReadOptions,
+    ) -> impl Future<Output = CacheResult<CacheLookup<V>>> + Send {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_get.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock get failed".to_string()));
-        }
-        Ok(self.store.lock().unwrap().get(key).cloned().unwrap_or(None))
+        let res = if self.fail_get.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock get failed".to_string()))
+        } else {
+            let lookup = match self.store.lock().unwrap().get(key).cloned() {
+                Some(value) => CacheLookup::Hit(value),
+                None => CacheLookup::Miss,
+            };
+            Ok(lookup)
+        };
+        std::future::ready(res)
     }
 
-    pub(crate) async fn set(&self, key: &u64, value: Option<V>) -> CacheResult<()> {
+    pub(crate) fn set(
+        &self,
+        key: &u64,
+        value: Option<V>,
+    ) -> impl Future<Output = CacheResult<()>> + Send {
         self.set_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_set.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock set failed".to_string()));
-        }
-        self.store.lock().unwrap().insert(*key, value);
-        Ok(())
+        let res = if self.fail_set.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock set failed".to_string()))
+        } else {
+            self.store.lock().unwrap().insert(*key, value);
+            Ok(())
+        };
+        std::future::ready(res)
     }
 
-    pub(crate) async fn del(&self, key: &u64) -> CacheResult<()> {
+    pub(crate) fn del(&self, key: &u64) -> impl Future<Output = CacheResult<()>> + Send {
         self.del_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_del.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock del failed".to_string()));
-        }
-        self.store.lock().unwrap().remove(key);
-        Ok(())
+        let res = if self.fail_del.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock del failed".to_string()))
+        } else {
+            self.store.lock().unwrap().remove(key);
+            Ok(())
+        };
+        std::future::ready(res)
     }
 }
 

@@ -135,3 +135,16 @@ async fn cacheable_batch_business_error_is_returned_and_skips_mset() {
     assert_eq!(harness.load_inputs(), vec![vec![1, 2]]);
     assert_eq!(harness.cache.mset_calls(), 0);
 }
+
+#[tokio::test]
+async fn cacheable_batch_reuses_negative_cache_entries() {
+    let harness = CacheableBatchHarness::new();
+
+    let first = harness.load_users(vec![1, 4]).await.unwrap();
+    let second = harness.load_users(vec![1, 4]).await.unwrap();
+
+    assert_eq!(first.get(&4).cloned().unwrap(), None);
+    assert_eq!(second.get(&4).cloned().unwrap(), None);
+    assert_eq!(harness.load_inputs(), vec![vec![1, 4]]);
+    assert_eq!(harness.cache.mset_calls(), 1);
+}

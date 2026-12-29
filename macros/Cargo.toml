@@ -1,6 +1,6 @@
 [package]
 name = "accelerator-macros"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 description = "Procedural macros for the accelerator cache runtime"
@@ -17,3 +17,29 @@ proc-macro2 = "1.0.106"
 quote = "1.0.45"
 syn = { version = "2.0.117", features = ["full", "parsing"] }
 proc-macro-crate = "3.5.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+too_many_lines = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+disallowed_methods = "warn"
+
+# Low-signal pedantic lints for application code
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+doc_markdown = "allow"

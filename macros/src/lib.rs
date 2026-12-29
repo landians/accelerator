@@ -109,7 +109,7 @@ pub fn cacheable_batch(attr: TokenStream, item: TokenStream) -> TokenStream {
         Err(err) => return err.to_compile_error().into(),
     };
     let input = parse_macro_input!(item as ItemFn);
-    match expand_cacheable_batch(args, input) {
+    match expand_cacheable_batch(&args, input) {
         Ok(expanded) => expanded.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -133,16 +133,17 @@ fn expand_cacheable(
     args: CacheableArgs,
     mut item: ItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    ensure_async_method(&item.sig, "cacheable")?;
+    require_async_method(&item.sig, "cacheable")?;
     let ok_ty = parse_ok_type(&item.sig, "cacheable")?;
-    ensure_option_type(
+    require_option_type(
         &ok_ty,
         "cacheable requires a result-like return type where Ok is `Option<T>`",
     )?;
 
     let runtime = runtime_crate_path();
-    let on_get_error = on_cache_error_tokens(args.on_cache_error, &runtime, "cacheable", "get");
-    let on_set_error = on_cache_error_tokens(args.on_cache_error, &runtime, "cacheable", "set");
+    let read_err_tokens =
+        on_cache_error_tokens(args.on_cache_error, &runtime, "cacheable", "lookup");
+    let write_err_tokens = on_cache_error_tokens(args.on_cache_error, &runtime, "cacheable", "set");
     let cache_expr = args.cache;
     let key_expr = args.key;
     let allow_stale = args.allow_stale;
@@ -156,11 +157,15 @@ fn expand_cacheable(
             disable_load: true,
         };
 
-        match (#cache_expr).get(&__key, &__opts).await {
-            Ok(Some(__hit)) => return Ok(Some(__hit)),
-            Ok(None) => {}
+        let mut __stale = ::core::option::Option::None;
+        match (#cache_expr).lookup(&__key, &__opts).await {
+            Ok(#runtime::CacheLookup::Hit(__hit)) => return Ok(__hit),
+            Ok(#runtime::CacheLookup::Stale(__stale_val)) => {
+                __stale = ::core::option::Option::Some(__stale_val);
+            }
+            Ok(#runtime::CacheLookup::Miss) => {}
             Err(__cache_err) => {
-                #on_get_error
+                #read_err_tokens
             }
         }
 
@@ -169,16 +174,23 @@ fn expand_cacheable(
             Ok(__value) => {
                 if let Some(__present) = __value.as_ref() {
                     if let Err(__cache_err) = (#cache_expr).set(&__key, Some(__present.clone())).await {
-                        #on_set_error
+                        #write_err_tokens
                     }
                 } else if #cache_none {
                     if let Err(__cache_err) = (#cache_expr).set(&__key, None).await {
-                        #on_set_error
+                        #write_err_tokens
                     }
                 }
                 Ok(__value)
             }
-            Err(__err) => Err(__err),
+            Err(__err) => {
+                if #allow_stale {
+                    if let ::core::option::Option::Some(__stale_val) = __stale {
+                        return Ok(__stale_val);
+                    }
+                }
+                Err(__err)
+            }
         }
     }));
 
@@ -186,7 +198,7 @@ fn expand_cacheable(
 }
 
 fn expand_cache_put(args: CachePutArgs, mut item: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
-    ensure_async_method(&item.sig, "cache_put")?;
+    require_async_method(&item.sig, "cache_put")?;
     parse_ok_type(&item.sig, "cache_put")?;
 
     let runtime = runtime_crate_path();
@@ -219,7 +231,7 @@ fn expand_cache_evict(
     args: CacheEvictArgs,
     mut item: ItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    ensure_async_method(&item.sig, "cache_evict")?;
+    require_async_method(&item.sig, "cache_evict")?;
     parse_ok_type(&item.sig, "cache_evict")?;
 
     let runtime = runtime_crate_path();
@@ -259,33 +271,59 @@ fn expand_cache_evict(
 }
 
 fn expand_cacheable_batch(
-    args: CacheableBatchArgs,
+    args: &CacheableBatchArgs,
     mut item: ItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    ensure_async_method(&item.sig, "cacheable_batch")?;
+    require_async_method(&item.sig, "cacheable_batch")?;
     let ok_ty = parse_ok_type(&item.sig, "cacheable_batch")?;
-    ensure_hashmap_option_type(
+    require_hashmap_option_type(
         &ok_ty,
         "cacheable_batch requires a result-like return type where Ok is `HashMap<K, Option<V>>`",
     )?;
 
     let runtime = runtime_crate_path();
-    let on_mget_error = on_cache_error_with_fallback_tokens(
+    let empty_map = quote!(::std::collections::HashMap::new());
+    let read_err_tokens = on_cache_error_with_fallback_tokens(
         args.on_cache_error,
         &runtime,
         "cacheable_batch",
         "mget",
-        quote!(::std::collections::HashMap::new()),
+        &empty_map,
     );
-    let on_mset_error =
+    let write_err_tokens =
         on_cache_error_tokens(args.on_cache_error, &runtime, "cacheable_batch", "mset");
-    let cache_expr = args.cache;
-    let keys_expr = args.keys;
-    let allow_stale = args.allow_stale;
-    let miss_keys_rebind = build_miss_keys_rebind(&item.sig, &keys_expr, "cacheable_batch")?;
-    let original_block = item.block;
+    let miss_keys_rebind = build_miss_keys_rebind(&item.sig, &args.keys, "cacheable_batch")?;
 
-    item.block = Box::new(syn::parse_quote!({
+    *item.block = build_cacheable_batch_block(
+        &runtime,
+        &args.cache,
+        &args.keys,
+        args.allow_stale,
+        &read_err_tokens,
+        &write_err_tokens,
+        &miss_keys_rebind,
+        &item.block,
+    );
+
+    Ok(quote!(#item))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cacheable_batch_block(
+    runtime: &proc_macro2::TokenStream,
+    cache_expr: &Expr,
+    keys_expr: &Expr,
+    allow_stale: bool,
+    read_err_tokens: &proc_macro2::TokenStream,
+    write_err_tokens: &proc_macro2::TokenStream,
+    miss_keys_rebind: &proc_macro2::TokenStream,
+    original_block: &syn::Block,
+) -> syn::Block {
+    let partition_tokens = build_batch_partition_tokens(runtime);
+    let result_tokens =
+        build_batch_result_tokens(cache_expr, allow_stale, write_err_tokens, original_block);
+
+    syn::parse_quote!({
         let __requested = {
             let mut keys = ::std::vec::Vec::new();
             let mut seen = ::std::collections::HashSet::new();
@@ -306,28 +344,54 @@ fn expand_cacheable_batch(
             disable_load: true,
         };
 
-        let mut __values = match (#cache_expr).mget(&__requested, &__opts).await {
+        let __lookups = match (#cache_expr).mlookup(&__requested, &__opts).await {
             Ok(cached) => cached,
             Err(__cache_err) => {
-                #on_mget_error
+                #read_err_tokens
             }
         };
 
-        let __misses = __requested
-            .iter()
-            .filter(|key| match __values.get(*key) {
-                Some(value) => value.is_none(),
-                None => true,
-            })
-            .cloned()
-            .collect::<::std::vec::Vec<_>>();
+        #partition_tokens
 
         if __misses.is_empty() {
             return Ok(__values);
         }
 
         #miss_keys_rebind
+        #result_tokens
+    })
+}
 
+fn build_batch_partition_tokens(runtime: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {
+        let mut __values = ::std::collections::HashMap::with_capacity(__requested.len());
+        let mut __stale = ::std::collections::HashMap::new();
+        let mut __misses = ::std::vec::Vec::new();
+        for key in &__requested {
+            match __lookups.get(key) {
+                ::core::option::Option::Some(#runtime::CacheLookup::Hit(hit)) => {
+                    __values.insert(key.clone(), hit.clone());
+                }
+                ::core::option::Option::Some(#runtime::CacheLookup::Stale(stale_val)) => {
+                    __stale.insert(key.clone(), stale_val.clone());
+                    __misses.push(key.clone());
+                }
+                ::core::option::Option::Some(#runtime::CacheLookup::Miss)
+                | ::core::option::Option::None => {
+                    __misses.push(key.clone());
+                }
+            }
+        }
+    }
+}
+
+fn build_batch_result_tokens(
+    cache_expr: &Expr,
+    allow_stale: bool,
+    write_err_tokens: &proc_macro2::TokenStream,
+    original_block: &syn::Block,
+) -> proc_macro2::TokenStream {
+    quote! {
         let __result = (async #original_block).await;
         match __result {
             Ok(__loaded_map) => {
@@ -340,24 +404,32 @@ fn expand_cacheable_batch(
 
                 if !__writes.is_empty() {
                     if let Err(__cache_err) = (#cache_expr).mset(__writes).await {
-                        #on_mset_error
+                        #write_err_tokens
                     }
                 }
 
                 Ok(__values)
             }
-            Err(__err) => Err(__err),
+            Err(__err) => {
+                if #allow_stale && __misses.iter().all(|key| __stale.contains_key(key)) {
+                    for key in __misses {
+                        if let ::core::option::Option::Some(stale_val) = __stale.remove(&key) {
+                            __values.insert(key, stale_val);
+                        }
+                    }
+                    return Ok(__values);
+                }
+                Err(__err)
+            }
         }
-    }));
-
-    Ok(quote!(#item))
+    }
 }
 
 fn expand_cache_evict_batch(
     args: CacheEvictBatchArgs,
     mut item: ItemFn,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    ensure_async_method(&item.sig, "cache_evict_batch")?;
+    require_async_method(&item.sig, "cache_evict_batch")?;
     parse_ok_type(&item.sig, "cache_evict_batch")?;
 
     let runtime = runtime_crate_path();
@@ -413,8 +485,8 @@ fn expand_cache_evict_batch(
     Ok(quote!(#item))
 }
 
-/// Ensures the macro is used on an async method with a receiver.
-fn ensure_async_method(sig: &Signature, macro_name: &str) -> syn::Result<()> {
+/// Validates the macro is used on an async method with a receiver.
+fn require_async_method(sig: &Signature, macro_name: &str) -> syn::Result<()> {
     if sig.asyncness.is_none() {
         return Err(Error::new(
             sig.span(),
@@ -493,8 +565,8 @@ fn parse_ok_type(sig: &Signature, macro_name: &str) -> syn::Result<Type> {
     Ok(ok)
 }
 
-/// Ensures a type is `Option<T>`.
-fn ensure_option_type(ty: &Type, message: &str) -> syn::Result<()> {
+/// Validates a type is `Option<T>`.
+fn require_option_type(ty: &Type, message: &str) -> syn::Result<()> {
     let Type::Path(TypePath { path, .. }) = ty else {
         return Err(Error::new(ty.span(), message));
     };
@@ -510,8 +582,8 @@ fn ensure_option_type(ty: &Type, message: &str) -> syn::Result<()> {
     Ok(())
 }
 
-/// Ensures a type is `HashMap<K, Option<V>>`.
-fn ensure_hashmap_option_type(ty: &Type, message: &str) -> syn::Result<()> {
+/// Validates a type is `HashMap<K, Option<V>>`.
+fn require_hashmap_option_type(ty: &Type, message: &str) -> syn::Result<()> {
     let Type::Path(TypePath { path, .. }) = ty else {
         return Err(Error::new(ty.span(), message));
     };
@@ -541,25 +613,34 @@ fn ensure_hashmap_option_type(ty: &Type, message: &str) -> syn::Result<()> {
         return Err(Error::new(args.span(), message));
     };
 
-    ensure_option_type(value_ty, message)
+    require_option_type(value_ty, message)
 }
 
-/// Rebinds `keys` method parameter to cache misses when possible.
+/// Rebinds `keys` method parameter to cache misses; fails fast if `keys` cannot be rebound.
 fn build_miss_keys_rebind(
     sig: &Signature,
     keys_expr: &Expr,
     macro_name: &str,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let Expr::Path(path) = keys_expr else {
-        return Ok(quote! {});
+        return Err(Error::new(
+            keys_expr.span(),
+            format!("{macro_name} requires `keys` to be a method parameter identifier"),
+        ));
     };
 
     let Some(keys_ident) = path.path.get_ident() else {
-        return Ok(quote! {});
+        return Err(Error::new(
+            keys_expr.span(),
+            format!("{macro_name} requires `keys` to be a simple parameter identifier"),
+        ));
     };
 
     let Some(keys_ty) = method_arg_type(sig, keys_ident) else {
-        return Ok(quote! {});
+        return Err(Error::new(
+            keys_expr.span(),
+            format!("{macro_name} `keys` must refer to a method parameter"),
+        ));
     };
 
     match keys_ty {
@@ -661,7 +742,7 @@ fn on_cache_error_with_fallback_tokens(
     runtime: &proc_macro2::TokenStream,
     macro_name: &str,
     op_name: &str,
-    fallback: proc_macro2::TokenStream,
+    fallback: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     match mode {
         OnCacheError::Ignore => quote! {
@@ -972,11 +1053,10 @@ fn required<T>(slot: Option<T>, name: &str) -> syn::Result<T> {
 /// Resolves runtime crate path so macros work both inside and outside `accelerator`.
 fn runtime_crate_path() -> proc_macro2::TokenStream {
     match crate_name("accelerator") {
-        Ok(FoundCrate::Itself) => quote!(::accelerator),
         Ok(FoundCrate::Name(name)) => {
             let ident = format_ident!("{}", name);
             quote!(::#ident)
         }
-        Err(_) => quote!(::accelerator),
+        Ok(FoundCrate::Itself) | Err(_) => quote!(::accelerator),
     }
 }

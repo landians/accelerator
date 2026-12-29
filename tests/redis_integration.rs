@@ -16,14 +16,12 @@ fn redis_url() -> String {
 }
 
 async fn redis_ready(url: &str) -> bool {
-    let client = match redis::Client::open(url) {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = redis::Client::open(url) else {
+        return false;
     };
 
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(conn) => conn,
-        Err(_) => return false,
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return false;
     };
 
     let pong: redis::RedisResult<String> = conn.ping().await;
@@ -48,6 +46,13 @@ async fn skip_if_redis_unavailable(test_name: &str) -> Option<String> {
     }
 }
 
+fn test_entry(value: StoredValue<String>) -> StoredEntry<String> {
+    StoredEntry {
+        value,
+        expire_at: Instant::now() + Duration::from_secs(30),
+    }
+}
+
 #[tokio::test]
 async fn redis_backend_roundtrip_and_batch_ops() {
     let Some(url) = skip_if_redis_unavailable("redis_backend_roundtrip_and_batch_ops").await else {
@@ -57,36 +62,22 @@ async fn redis_backend_roundtrip_and_batch_ops() {
     let scope = unique_scope("remote-roundtrip");
     let backend = remote::redis::<String>()
         .url(url)
-        .key_prefix(scope.clone())
+        .key_prefix(scope)
         .build()
         .unwrap();
 
     backend
-        .set(
-            "k1",
-            StoredEntry {
-                value: StoredValue::Value("v1".to_string()),
-                expire_at: Instant::now() + Duration::from_secs(30),
-            },
-        )
+        .set("k1", test_entry(StoredValue::Value("v1".to_string())))
         .await
         .unwrap();
 
-    let mut mset_map = HashMap::new();
-    mset_map.insert(
-        "k2".to_string(),
-        StoredEntry {
-            value: StoredValue::Value("v2".to_string()),
-            expire_at: Instant::now() + Duration::from_secs(30),
-        },
-    );
-    mset_map.insert(
-        "k3".to_string(),
-        StoredEntry {
-            value: StoredValue::Null,
-            expire_at: Instant::now() + Duration::from_secs(30),
-        },
-    );
+    let mset_map = HashMap::from([
+        (
+            "k2".to_string(),
+            test_entry(StoredValue::Value("v2".to_string())),
+        ),
+        ("k3".to_string(), test_entry(StoredValue::Null)),
+    ]);
     backend.mset(mset_map).await.unwrap();
 
     let one = backend.get("k1").await.unwrap();
@@ -126,7 +117,7 @@ async fn redis_backend_roundtrip_and_batch_ops() {
         .mget(&["k1".to_string(), "k2".to_string(), "k3".to_string()])
         .await
         .unwrap();
-    assert!(after.values().all(|value| value.is_none()));
+    assert!(after.values().all(Option::is_none));
 }
 
 #[tokio::test]
@@ -245,7 +236,6 @@ async fn level_cache_mget_covers_all_keys_and_writes_back() {
         .loader_fn(|key: u64| async move {
             match key {
                 2 => Ok(Some("two-loaded".to_string())),
-                3 => Ok(None),
                 _ => Ok(None),
             }
         })

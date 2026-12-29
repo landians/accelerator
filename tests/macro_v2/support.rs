@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use accelerator::cache::ReadOptions;
 use accelerator::macros::{cache_evict_batch, cacheable_batch};
-use accelerator::{CacheError, CacheResult};
+use accelerator::{CacheError, CacheLookup, CacheResult};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct User {
@@ -107,50 +108,60 @@ where
         self.last_mdel_keys.lock().unwrap().clone()
     }
 
-    pub(crate) async fn mget(
+    pub(crate) fn mlookup(
         &self,
         keys: &[u64],
         _opts: &ReadOptions,
-    ) -> CacheResult<HashMap<u64, Option<V>>> {
+    ) -> impl Future<Output = CacheResult<HashMap<u64, CacheLookup<V>>>> + Send {
         self.mget_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_mget.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock mget failed".to_string()));
-        }
-
-        let store = self.store.lock().unwrap();
-        let mut values = HashMap::with_capacity(keys.len());
-        for key in keys {
-            values.insert(*key, store.get(key).cloned().unwrap_or(None));
-        }
-        Ok(values)
+        let res = if self.fail_mget.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock mget failed".to_string()))
+        } else {
+            let store = self.store.lock().unwrap();
+            let mut values = HashMap::with_capacity(keys.len());
+            for key in keys {
+                let entry = match store.get(key).cloned() {
+                    Some(value) => CacheLookup::Hit(value),
+                    None => CacheLookup::Miss,
+                };
+                values.insert(*key, entry);
+            }
+            Ok(values)
+        };
+        std::future::ready(res)
     }
 
-    pub(crate) async fn mset(&self, entries: HashMap<u64, Option<V>>) -> CacheResult<()> {
+    pub(crate) fn mset(
+        &self,
+        entries: HashMap<u64, Option<V>>,
+    ) -> impl Future<Output = CacheResult<()>> + Send {
         self.mset_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_mset.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock mset failed".to_string()));
-        }
-
-        self.last_mset_sizes.lock().unwrap().push(entries.len());
-        let mut store = self.store.lock().unwrap();
-        for (key, value) in entries {
-            store.insert(key, value);
-        }
-        Ok(())
+        let res = if self.fail_mset.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock mset failed".to_string()))
+        } else {
+            self.last_mset_sizes.lock().unwrap().push(entries.len());
+            let mut store = self.store.lock().unwrap();
+            for (key, value) in entries {
+                store.insert(key, value);
+            }
+            Ok(())
+        };
+        std::future::ready(res)
     }
 
-    pub(crate) async fn mdel(&self, keys: &[u64]) -> CacheResult<()> {
+    pub(crate) fn mdel(&self, keys: &[u64]) -> impl Future<Output = CacheResult<()>> + Send {
         self.mdel_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_mdel.load(Ordering::SeqCst) {
-            return Err(CacheError::Backend("mock mdel failed".to_string()));
-        }
-
-        self.last_mdel_keys.lock().unwrap().push(keys.to_vec());
-        let mut store = self.store.lock().unwrap();
-        for key in keys {
-            store.remove(key);
-        }
-        Ok(())
+        let res = if self.fail_mdel.load(Ordering::SeqCst) {
+            Err(CacheError::Backend("mock mdel failed".to_string()))
+        } else {
+            self.last_mdel_keys.lock().unwrap().push(keys.to_vec());
+            let mut store = self.store.lock().unwrap();
+            for key in keys {
+                store.remove(key);
+            }
+            Ok(())
+        };
+        std::future::ready(res)
     }
 }
 

@@ -22,6 +22,7 @@ pub enum ReadValueMode {
 
 /// Runtime configuration for `LevelCache`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // Public config struct exposes independent feature flags.
 pub struct CacheConfig {
     /// Logical namespace used in encoded keys and invalidation channel.
     pub area: String,
