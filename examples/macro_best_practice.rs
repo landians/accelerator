@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,18 +22,26 @@ struct UserRepo {
 }
 
 impl UserRepo {
-    async fn find_by_id(&self, user_id: u64) -> CacheResult<Option<User>> {
-        Ok(self.table.lock().unwrap().get(&user_id).cloned())
+    fn find_by_id(&self, user_id: u64) -> Option<User> {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&user_id)
+            .cloned()
     }
 
-    async fn upsert(&self, user: User) -> CacheResult<()> {
-        self.table.lock().unwrap().insert(user.id, user);
-        Ok(())
+    fn upsert(&self, user: User) {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user.id, user);
     }
 
-    async fn delete(&self, user_id: u64) -> CacheResult<()> {
-        self.table.lock().unwrap().remove(&user_id);
-        Ok(())
+    fn delete(&self, user_id: u64) {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&user_id);
     }
 }
 
@@ -61,7 +71,7 @@ impl UserService {
         on_cache_error = "ignore"
     )]
     async fn get_user(&self, user_id: u64) -> CacheResult<Option<User>> {
-        self.repo.find_by_id(user_id).await
+        Ok(self.repo.find_by_id(user_id))
     }
 
     #[cache_put(
@@ -71,7 +81,7 @@ impl UserService {
         on_cache_error = "propagate"
     )]
     async fn save_user(&self, user: User) -> ServiceResult<()> {
-        self.repo.upsert(user.clone()).await?;
+        self.repo.upsert(user.clone());
         Ok(())
     }
 
@@ -82,7 +92,7 @@ impl UserService {
         on_cache_error = "propagate"
     )]
     async fn delete_user(&self, user_id: u64) -> ServiceResult<()> {
-        self.repo.delete(user_id).await?;
+        self.repo.delete(user_id);
         Ok(())
     }
 }

@@ -1,10 +1,43 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 
+use moka::Expiry;
 use moka::future::Cache;
 
 use crate::backend::{LocalBackend, StoredEntry};
 use crate::error::CacheResult;
+
+/// Default extra retention after `expire_at` so stale fallback can read
+/// recently expired entries before Moka reaps them.
+const DEFAULT_STALE_RETENTION: Duration = Duration::from_secs(60);
+
+struct StoredEntryExpiry {
+    stale_retention: Duration,
+}
+
+impl<V> Expiry<String, StoredEntry<V>> for StoredEntryExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        value: &StoredEntry<V>,
+        created_at: Instant,
+    ) -> Option<Duration> {
+        let ttl = value.expire_at.saturating_duration_since(created_at);
+        Some(ttl.saturating_add(self.stale_retention))
+    }
+
+    fn expire_after_update(
+        &self,
+        _key: &String,
+        value: &StoredEntry<V>,
+        updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        let ttl = value.expire_at.saturating_duration_since(updated_at);
+        Some(ttl.saturating_add(self.stale_retention))
+    }
+}
 
 /// Local in-memory backend implemented by `moka::future::Cache`.
 #[derive(Clone)]
@@ -20,9 +53,12 @@ impl<V> MokaBackend<V>
 where
     V: Clone + Send + Sync + 'static,
 {
-    /// Creates a new moka backend with bounded capacity.
-    fn new(max_capacity: u64) -> Self {
-        let cache = Cache::builder().max_capacity(max_capacity).build();
+    /// Creates a new moka backend with bounded capacity and entry expiry.
+    fn new(max_capacity: u64, stale_retention: Duration) -> Self {
+        let cache = Cache::builder()
+            .max_capacity(max_capacity)
+            .expire_after(StoredEntryExpiry { stale_retention })
+            .build();
         Self { cache }
     }
 
@@ -63,10 +99,10 @@ where
         Ok(())
     }
 
-    /// Writes multiple entries sequentially.
+    /// Writes multiple entries without extra key allocations.
     pub async fn mset(&self, entries: HashMap<String, StoredEntry<V>>) -> CacheResult<()> {
         for (key, entry) in entries {
-            self.set(&key, entry).await?;
+            self.cache.insert(key, entry).await;
         }
         Ok(())
     }
@@ -124,6 +160,8 @@ where
 pub struct MokaBuilder<V> {
     /// Max entry count accepted by moka.
     max_capacity: u64,
+    /// Extra retention after `expire_at` for stale fallback before eviction.
+    stale_retention: Duration,
     /// Type marker.
     _marker: PhantomData<V>,
 }
@@ -133,6 +171,7 @@ impl<V> Default for MokaBuilder<V> {
     fn default() -> Self {
         Self {
             max_capacity: 100_000,
+            stale_retention: DEFAULT_STALE_RETENTION,
             _marker: PhantomData,
         }
     }
@@ -148,9 +187,16 @@ where
         self
     }
 
+    /// Sets how long expired entries remain eligible for stale fallback
+    /// before Moka evicts them automatically.
+    pub fn stale_retention(mut self, duration: Duration) -> Self {
+        self.stale_retention = duration;
+        self
+    }
+
     /// Builds a moka backend instance.
     pub fn build(self) -> CacheResult<MokaBackend<V>> {
-        Ok(MokaBackend::new(self.max_capacity))
+        Ok(MokaBackend::new(self.max_capacity, self.stale_retention))
     }
 }
 

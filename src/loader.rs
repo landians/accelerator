@@ -3,6 +3,8 @@ use std::future::Future;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
+use futures_util::future::try_join_all;
+
 use crate::error::CacheResult;
 
 /// Single-key data loader abstraction.
@@ -39,6 +41,7 @@ where
     K: Sync,
 {
     /// Always returns miss to indicate "loader unavailable".
+    #[allow(clippy::unused_async_trait_impl)] // Keeps Send future without requiring V: Send.
     async fn load(&self, _key: &K) -> CacheResult<Option<V>> {
         Ok(None)
     }
@@ -49,6 +52,7 @@ where
     K: Clone + Eq + Hash + Sync,
 {
     /// Returns an all-miss map for requested keys.
+    #[allow(clippy::unused_async_trait_impl)] // Keeps Send future without requiring K/V: Send.
     async fn mload(&self, keys: &[K]) -> CacheResult<HashMap<K, Option<V>>> {
         let mut values = HashMap::with_capacity(keys.len());
         for key in keys {
@@ -106,23 +110,26 @@ where
     F: Fn(K) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = CacheResult<Option<V>>> + Send + 'static,
 {
-    /// Sequential fallback batch implementation built from single-key loader.
+    /// Concurrent fallback batch implementation built from single-key loader.
     async fn mload(&self, keys: &[K]) -> CacheResult<HashMap<K, Option<V>>> {
-        let mut values = HashMap::with_capacity(keys.len());
-        for key in keys {
-            values.insert(key.clone(), (self.load_fn)(key.clone()).await?);
-        }
-        Ok(values)
+        let futures = keys.iter().map(|key| {
+            let key = key.clone();
+            let fut = (self.load_fn)(key.clone());
+            async move { fut.await.map(|value| (key, value)) }
+        });
+        let pairs = try_join_all(futures).await?;
+        Ok(pairs.into_iter().collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::future::Future;
     use std::hash::Hash;
     use std::sync::{Arc, Mutex};
 
-    use crate::error::{CacheError, CacheResult};
+    use crate::error::CacheResult;
     use crate::loader::{FnLoader, Loader, MLoader, NoopLoader};
 
     fn map_keys_to_optional_values<K, V>(keys: &[K], found: &HashMap<K, V>) -> HashMap<K, Option<V>>
@@ -153,21 +160,17 @@ mod tests {
             }
         }
 
-        async fn find_by_id(&self, id: u64) -> Result<Option<String>, &'static str> {
+        fn find_by_id(&self, id: u64) -> Option<String> {
             self.single_queries.lock().unwrap().push(id);
-            Ok(self.rows.get(&id).cloned())
+            self.rows.get(&id).cloned()
         }
 
-        async fn find_by_ids(&self, ids: &[u64]) -> Result<HashMap<u64, String>, &'static str> {
+        fn find_by_ids(&self, ids: &[u64]) -> HashMap<u64, String> {
             self.batched_queries.lock().unwrap().push(ids.to_vec());
 
-            let mut found = HashMap::with_capacity(ids.len());
-            for id in ids {
-                if let Some(value) = self.rows.get(id) {
-                    found.insert(*id, value.clone());
-                }
-            }
-            Ok(found)
+            ids.iter()
+                .filter_map(|id| self.rows.get(id).map(|value| (*id, value.clone())))
+                .collect()
         }
 
         fn recorded_single_queries(&self) -> Vec<u64> {
@@ -191,22 +194,18 @@ mod tests {
     }
 
     impl Loader<u64, String> for FakeUserRepoLoader {
-        async fn load(&self, key: &u64) -> CacheResult<Option<String>> {
-            self.repo
-                .find_by_id(*key)
-                .await
-                .map_err(|err| CacheError::Loader(format!("find_by_id failed: {err}")))
+        fn load(&self, key: &u64) -> impl Future<Output = CacheResult<Option<String>>> + Send {
+            std::future::ready(Ok(self.repo.find_by_id(*key)))
         }
     }
 
     impl MLoader<u64, String> for FakeUserRepoLoader {
-        async fn mload(&self, keys: &[u64]) -> CacheResult<HashMap<u64, Option<String>>> {
-            let found = self
-                .repo
-                .find_by_ids(keys)
-                .await
-                .map_err(|err| CacheError::Loader(format!("find_by_ids failed: {err}")))?;
-            Ok(map_keys_to_optional_values(keys, &found))
+        fn mload(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = CacheResult<HashMap<u64, Option<String>>>> + Send {
+            let found = self.repo.find_by_ids(keys);
+            std::future::ready(Ok(map_keys_to_optional_values(keys, &found)))
         }
     }
 
@@ -218,7 +217,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(values.len(), 3);
-        assert!(values.values().all(|value| value.is_none()));
+        assert!(values.values().all(Option::is_none));
     }
 
     #[tokio::test]

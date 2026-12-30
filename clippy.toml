@@ -1,0 +1,13 @@
+# Workspace Clippy thresholds and bans.
+# Keeps control flow flat and catches async/production footguns at compile time.
+cognitive-complexity-threshold = 12
+excessive-nesting-threshold = 4
+too-many-lines-threshold = 60
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Do not block async worker threads; use tokio::time::sleep instead." },
+]

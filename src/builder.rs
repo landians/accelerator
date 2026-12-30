@@ -308,12 +308,18 @@ where
             ));
         }
 
-        if let Some(ratio) = self.config.ttl_jitter_ratio {
-            if !(0.0..=1.0).contains(&ratio) {
-                return Err(CacheError::InvalidConfig(
-                    "ttl_jitter_ratio must be in [0.0, 1.0]".to_string(),
-                ));
-            }
+        if let Some(ratio) = self.config.ttl_jitter_ratio
+            && !(0.0..=1.0).contains(&ratio)
+        {
+            return Err(CacheError::InvalidConfig(
+                "ttl_jitter_ratio must be in [0.0, 1.0]".to_string(),
+            ));
+        }
+
+        if self.config.read_value_mode == ReadValueMode::SharedArc {
+            return Err(CacheError::InvalidConfig(
+                "read_value_mode=SharedArc is not yet implemented".to_string(),
+            ));
         }
 
         match self.config.mode {
@@ -342,6 +348,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::future::Future;
     use std::time::Duration;
 
     use crate::backend::{InvalidationSubscriber, LocalBackend, RemoteBackend, StoredEntry};
@@ -354,39 +361,53 @@ mod tests {
     struct FakeLocalBackend;
 
     impl LocalBackend<String> for FakeLocalBackend {
-        async fn get(&self, _key: &str) -> CacheResult<Option<StoredEntry<String>>> {
-            Ok(None)
+        fn get(
+            &self,
+            _key: &str,
+        ) -> impl Future<Output = CacheResult<Option<StoredEntry<String>>>> + Send {
+            std::future::ready(Ok(None))
         }
 
-        async fn peek(&self, _key: &str) -> CacheResult<Option<StoredEntry<String>>> {
-            Ok(None)
+        fn peek(
+            &self,
+            _key: &str,
+        ) -> impl Future<Output = CacheResult<Option<StoredEntry<String>>>> + Send {
+            std::future::ready(Ok(None))
         }
 
-        async fn mget(
+        fn mget(
             &self,
             keys: &[String],
-        ) -> CacheResult<HashMap<String, Option<StoredEntry<String>>>> {
+        ) -> impl Future<Output = CacheResult<HashMap<String, Option<StoredEntry<String>>>>> + Send
+        {
             let mut values = HashMap::with_capacity(keys.len());
             for key in keys {
                 values.insert(key.clone(), None);
             }
-            Ok(values)
+            std::future::ready(Ok(values))
         }
 
-        async fn set(&self, _key: &str, _entry: StoredEntry<String>) -> CacheResult<()> {
-            Ok(())
+        fn set(
+            &self,
+            _key: &str,
+            _entry: StoredEntry<String>,
+        ) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn mset(&self, _entries: HashMap<String, StoredEntry<String>>) -> CacheResult<()> {
-            Ok(())
+        fn mset(
+            &self,
+            _entries: HashMap<String, StoredEntry<String>>,
+        ) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn del(&self, _key: &str) -> CacheResult<()> {
-            Ok(())
+        fn del(&self, _key: &str) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn mdel(&self, _keys: &[String]) -> CacheResult<()> {
-            Ok(())
+        fn mdel(&self, _keys: &[String]) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
     }
 
@@ -394,8 +415,8 @@ mod tests {
     struct FakeSubscriber;
 
     impl InvalidationSubscriber for FakeSubscriber {
-        async fn next_message(&mut self) -> Option<CacheResult<String>> {
-            None
+        fn next_message(&mut self) -> impl Future<Output = Option<CacheResult<String>>> + Send {
+            std::future::ready(None)
         }
     }
 
@@ -405,43 +426,61 @@ mod tests {
     impl RemoteBackend<String> for FakeRemoteBackend {
         type Subscriber = FakeSubscriber;
 
-        async fn get(&self, _key: &str) -> CacheResult<Option<StoredEntry<String>>> {
-            Ok(None)
+        fn get(
+            &self,
+            _key: &str,
+        ) -> impl Future<Output = CacheResult<Option<StoredEntry<String>>>> + Send {
+            std::future::ready(Ok(None))
         }
 
-        async fn mget(
+        fn mget(
             &self,
             keys: &[String],
-        ) -> CacheResult<HashMap<String, Option<StoredEntry<String>>>> {
+        ) -> impl Future<Output = CacheResult<HashMap<String, Option<StoredEntry<String>>>>> + Send
+        {
             let mut values = HashMap::with_capacity(keys.len());
             for key in keys {
                 values.insert(key.clone(), None);
             }
-            Ok(values)
+            std::future::ready(Ok(values))
         }
 
-        async fn set(&self, _key: &str, _entry: StoredEntry<String>) -> CacheResult<()> {
-            Ok(())
+        fn set(
+            &self,
+            _key: &str,
+            _entry: StoredEntry<String>,
+        ) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn mset(&self, _entries: HashMap<String, StoredEntry<String>>) -> CacheResult<()> {
-            Ok(())
+        fn mset(
+            &self,
+            _entries: HashMap<String, StoredEntry<String>>,
+        ) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn del(&self, _key: &str) -> CacheResult<()> {
-            Ok(())
+        fn del(&self, _key: &str) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn mdel(&self, _keys: &[String]) -> CacheResult<()> {
-            Ok(())
+        fn mdel(&self, _keys: &[String]) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn publish(&self, _channel: &str, _payload: &str) -> CacheResult<()> {
-            Ok(())
+        fn publish(
+            &self,
+            _channel: &str,
+            _payload: &str,
+        ) -> impl Future<Output = CacheResult<()>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn subscribe(&self, _channel: &str) -> CacheResult<Self::Subscriber> {
-            Ok(FakeSubscriber)
+        fn subscribe(
+            &self,
+            _channel: &str,
+        ) -> impl Future<Output = CacheResult<Self::Subscriber>> + Send {
+            std::future::ready(Ok(FakeSubscriber))
         }
     }
 
@@ -478,7 +517,7 @@ mod tests {
         let cache = LevelCacheBuilder::<u64, String>::new()
             .mode(CacheMode::Local)
             .local(local_backend)
-            .key_converter(|k| k.to_string())
+            .key_converter(ToString::to_string)
             .build();
 
         assert!(cache.is_ok());
@@ -523,5 +562,20 @@ mod tests {
             .build();
 
         assert!(cache.is_ok());
+    }
+
+    #[test]
+    fn build_fails_on_unimplemented_shared_arc_read_mode() {
+        let local_backend = local::moka::<String>().build().unwrap();
+
+        let err = LevelCacheBuilder::<u64, String>::new()
+            .mode(CacheMode::Local)
+            .local(local_backend)
+            .read_value_mode(crate::config::ReadValueMode::SharedArc)
+            .build()
+            .err()
+            .expect("expected build to fail when SharedArc is requested");
+
+        assert!(format!("{err}").contains("SharedArc"));
     }
 }

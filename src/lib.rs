@@ -29,7 +29,9 @@ pub mod macros {
 /// Re-export of backend storage value types.
 pub use backend::{InvalidationSubscriber, LocalBackend, RemoteBackend, StoredEntry, StoredValue};
 /// Re-export of core cache API.
-pub use cache::{CacheDiagnosticSnapshot, CacheMetricsSnapshot, LevelCache, ReadOptions};
+pub use cache::{
+    CacheDiagnosticSnapshot, CacheLookup, CacheMetricsSnapshot, LevelCache, ReadOptions,
+};
 /// Re-export of key configuration enums.
 pub use config::{CacheMode, ReadValueMode};
 /// Re-export of error and result types.

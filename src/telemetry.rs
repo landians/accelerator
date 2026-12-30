@@ -179,7 +179,7 @@ fn build_exporter(
         OtlpTransport::Http => {
             let mut builder = SpanExporter::builder()
                 .with_http()
-                .with_endpoint(normalize_http_trace_endpoint(endpoint));
+                .with_endpoint(format_http_trace_endpoint(endpoint));
             if let Some(auth) = authorization {
                 let mut headers = HashMap::new();
                 headers.insert("authorization".to_string(), auth);
@@ -192,7 +192,7 @@ fn build_exporter(
     }
 }
 
-fn normalize_http_trace_endpoint(endpoint: &str) -> String {
+fn format_http_trace_endpoint(endpoint: &str) -> String {
     let trimmed = endpoint.trim_end_matches('/');
     if trimmed.ends_with("/v1/traces") {
         trimmed.to_string()

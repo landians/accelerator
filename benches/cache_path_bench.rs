@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,19 +25,18 @@ struct User {
 struct BenchRepo;
 
 impl BenchRepo {
-    async fn get_user(&self, user_id: u64) -> CacheResult<Option<User>> {
-        Ok(Some(User {
+    fn get_user(user_id: u64) -> User {
+        User {
             id: user_id,
             name: format!("user-{user_id}"),
-        }))
+        }
     }
 
-    async fn batch_get_users(&self, user_ids: &[u64]) -> CacheResult<HashMap<u64, Option<User>>> {
-        let mut values = HashMap::with_capacity(user_ids.len());
-        for user_id in user_ids {
-            values.insert(*user_id, self.get_user(*user_id).await?);
-        }
-        Ok(values)
+    fn batch_get_users(user_ids: &[u64]) -> HashMap<u64, Option<User>> {
+        user_ids
+            .iter()
+            .map(|&user_id| (user_id, Some(Self::get_user(user_id))))
+            .collect()
     }
 }
 
@@ -70,14 +71,12 @@ fn build_remote_cache(area: &str, key_prefix: &str, redis_url: &str) -> LevelCac
 }
 
 async fn redis_ready(redis_url: &str) -> bool {
-    let client = match redis::Client::open(redis_url) {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = redis::Client::open(redis_url) else {
+        return false;
     };
 
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(conn) => conn,
-        Err(_) => return false,
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return false;
     };
 
     conn.ping::<String>().await.is_ok()
@@ -85,7 +84,6 @@ async fn redis_ready(redis_url: &str) -> bool {
 
 struct HandwrittenService {
     cache: LevelCache<u64, User>,
-    repo: BenchRepo,
 }
 
 impl HandwrittenService {
@@ -94,10 +92,7 @@ impl HandwrittenService {
     }
 
     fn new_with_cache(cache: LevelCache<u64, User>) -> Self {
-        Self {
-            cache,
-            repo: BenchRepo,
-        }
+        Self { cache }
     }
 
     async fn get_user(&self, user_id: u64) -> CacheResult<Option<User>> {
@@ -110,7 +105,7 @@ impl HandwrittenService {
             return Ok(Some(hit));
         }
 
-        let loaded = self.repo.get_user(user_id).await?;
+        let loaded = Some(BenchRepo::get_user(user_id));
         if let Some(value) = loaded.as_ref() {
             self.cache.set(&user_id, Some(value.clone())).await?;
         }
@@ -142,7 +137,7 @@ impl HandwrittenService {
             return Ok(values);
         }
 
-        let loaded = self.repo.batch_get_users(&misses).await?;
+        let loaded = BenchRepo::batch_get_users(&misses);
         let mut writes = HashMap::with_capacity(misses.len());
 
         for user_id in misses {
@@ -158,7 +153,6 @@ impl HandwrittenService {
 
 struct MacroService {
     cache: LevelCache<u64, User>,
-    repo: BenchRepo,
 }
 
 impl MacroService {
@@ -167,20 +161,17 @@ impl MacroService {
     }
 
     fn new_with_cache(cache: LevelCache<u64, User>) -> Self {
-        Self {
-            cache,
-            repo: BenchRepo,
-        }
+        Self { cache }
     }
 
     #[cacheable(cache = self.cache, key = user_id)]
     async fn get_user(&self, user_id: u64) -> CacheResult<Option<User>> {
-        self.repo.get_user(user_id).await
+        Ok(Some(BenchRepo::get_user(user_id)))
     }
 
     #[cacheable_batch(cache = self.cache, keys = user_ids)]
     async fn batch_get_users(&self, user_ids: Vec<u64>) -> CacheResult<HashMap<u64, Option<User>>> {
-        self.repo.batch_get_users(&user_ids).await
+        Ok(BenchRepo::batch_get_users(&user_ids))
     }
 }
 
@@ -234,40 +225,45 @@ fn bench_single_key(c: &mut Criterion) {
     });
 
     group.finish();
+    bench_single_key_remote(c, &runtime);
+}
 
+fn bench_single_key_remote(c: &mut Criterion, runtime: &tokio::runtime::Runtime) {
     let redis_url = std::env::var("ACCELERATOR_BENCH_REDIS_URL")
         .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
-    if runtime.block_on(redis_ready(&redis_url)) {
-        let key_prefix = "accelerator-bench-single-remote";
-        let remote_manual = Arc::new(HandwrittenService::new_with_cache(build_remote_cache(
-            "bench-single-remote-manual",
-            key_prefix,
-            &redis_url,
-        )));
-        let remote_macro = Arc::new(MacroService::new_with_cache(build_remote_cache(
-            "bench-single-remote-macro",
-            key_prefix,
-            &redis_url,
-        )));
-
-        runtime.block_on(async {
-            remote_manual.get_user(9001).await.unwrap();
-            remote_macro.get_user(9002).await.unwrap();
-        });
-
-        let mut remote_group = c.benchmark_group("single_key_remote");
-        remote_group.bench_function("hit/manual", |b| {
-            let remote_manual = remote_manual.clone();
-            b.to_async(&runtime)
-                .iter(|| async { remote_manual.get_user(9001).await.unwrap() });
-        });
-        remote_group.bench_function("hit/macro", |b| {
-            let remote_macro = remote_macro.clone();
-            b.to_async(&runtime)
-                .iter(|| async { remote_macro.get_user(9002).await.unwrap() });
-        });
-        remote_group.finish();
+    if !runtime.block_on(redis_ready(&redis_url)) {
+        return;
     }
+
+    let key_prefix = "accelerator-bench-single-remote";
+    let remote_manual = Arc::new(HandwrittenService::new_with_cache(build_remote_cache(
+        "bench-single-remote-manual",
+        key_prefix,
+        &redis_url,
+    )));
+    let remote_macro = Arc::new(MacroService::new_with_cache(build_remote_cache(
+        "bench-single-remote-macro",
+        key_prefix,
+        &redis_url,
+    )));
+
+    runtime.block_on(async {
+        remote_manual.get_user(9001).await.unwrap();
+        remote_macro.get_user(9002).await.unwrap();
+    });
+
+    let mut remote_group = c.benchmark_group("single_key_remote");
+    remote_group.bench_function("hit/manual", |b| {
+        let remote_manual = remote_manual.clone();
+        b.to_async(runtime)
+            .iter(|| async { remote_manual.get_user(9001).await.unwrap() });
+    });
+    remote_group.bench_function("hit/macro", |b| {
+        let remote_macro = remote_macro.clone();
+        b.to_async(runtime)
+            .iter(|| async { remote_macro.get_user(9002).await.unwrap() });
+    });
+    remote_group.finish();
 }
 
 fn bench_batch(c: &mut Criterion) {
